@@ -1,10 +1,14 @@
-//! Version-tolerant vLLM `MessagePack` wire types.
+//! Version-tolerant vLLM `MessagePack` schema adapters.
+//!
+//! The codec module is the only consumer of these Serde types. Custom sequence handling accepts
+//! vLLM batch variants without exposing wire-layout details to the domain model.
 
 use std::fmt;
 
 use rmpv::Value;
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_bytes::ByteBuf;
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +69,65 @@ impl<'de> Deserialize<'de> for WireEventBatch {
         D: Deserializer<'de>,
     {
         deserializer.deserialize_seq(WireEventBatchVisitor)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum EncodedEngineBlockHash {
+    Integer(u64),
+    Bytes(ByteBuf),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+pub(crate) enum EncodedCacheEvent {
+    BlockStored {
+        block_hashes: Vec<EncodedEngineBlockHash>,
+        parent_block_hash: Option<EncodedEngineBlockHash>,
+        token_ids: Vec<u32>,
+        block_size: u32,
+        lora_id: Option<i64>,
+        medium: Option<String>,
+        lora_name: Option<String>,
+        extra_keys: Option<Vec<Option<Value>>>,
+        group_idx: Option<u32>,
+        kv_cache_spec_kind: Option<String>,
+        kv_cache_spec_sliding_window: Option<u32>,
+        locality: Option<String>,
+    },
+    BlockRemoved {
+        block_hashes: Vec<EncodedEngineBlockHash>,
+        medium: Option<String>,
+        group_idx: Option<u32>,
+        locality: Option<String>,
+    },
+    AllBlocksCleared {},
+}
+
+pub(crate) struct EncodedEventBatch {
+    pub(crate) timestamp: f64,
+    pub(crate) events: Vec<EncodedCacheEvent>,
+    pub(crate) data_parallel_rank: Option<u32>,
+}
+
+impl Serialize for EncodedEventBatch {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let field_count = if self.data_parallel_rank.is_some() {
+            3
+        } else {
+            2
+        };
+        let mut sequence = serializer.serialize_seq(Some(field_count))?;
+        sequence.serialize_element(&self.timestamp)?;
+        sequence.serialize_element(&self.events)?;
+        if let Some(rank) = self.data_parallel_rank {
+            sequence.serialize_element(&rank)?;
+        }
+        sequence.end()
     }
 }
 

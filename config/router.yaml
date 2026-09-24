@@ -1,0 +1,37 @@
+listen: 127.0.0.1:3000
+
+health:
+  interval: 1s
+  timeout: 500ms
+  failure_threshold: 2
+
+retry:
+  max_attempts: 2
+
+state:
+  replay_timeout: 2s
+  replay_max_events: 4096
+  reconnect_delay: 250ms
+  metrics_interval: 1s
+  metrics_timeout: 500ms
+  reservation_ttl: 30s
+
+cache_namespace:
+  model_revision: Qwen/Qwen2.5-0.5B-Instruct
+  tokenizer_revision: 7ae557604adf67be50417f59c2c2f167def9a775
+  tokenizer_path: /path/to/qwen/tokenizer.json
+  block_size: 16
+
+endpoints:
+  - id: qwen-0
+    base_url: http://127.0.0.1:8001
+    health_path: /health
+    kv_events: tcp://127.0.0.1:6201
+    kv_replay: tcp://127.0.0.1:7201
+    kv_topic: qwen-0
+  - id: qwen-1
+    base_url: http://127.0.0.1:8002
+    health_path: /health
+    kv_events: tcp://127.0.0.1:6202
+    kv_replay: tcp://127.0.0.1:7202
+    kv_topic: qwen-1

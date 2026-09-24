@@ -1,10 +1,16 @@
-//! Validated cache-event domain types.
+//! Validated cache-event domain types shared by producers and consumers.
+//!
+//! [`EventBatch`] is the decoded publication root. Its [`CacheEvent`] values describe stored,
+//! removed, or cleared cache blocks without exposing the `MessagePack` representation.
 
 use rmpv::Value;
 
 /// A tokenizer output value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct TokenId(u32);
+pub struct TokenId(
+    /// The tokenizer vocabulary index.
+    u32,
+);
 
 impl TokenId {
     /// Creates a token ID.
@@ -24,14 +30,23 @@ impl TokenId {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum EngineBlockHash {
     /// The backward-compatible 64-bit event representation.
-    Integer(u64),
+    Integer(
+        /// The engine-assigned integer hash.
+        u64,
+    ),
     /// The complete byte representation used by newer hash configurations.
-    Bytes(Box<[u8]>),
+    Bytes(
+        /// The opaque engine-assigned hash bytes.
+        Box<[u8]>,
+    ),
 }
 
 /// A vLLM KV-cache group identifier.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct GroupId(u32);
+pub struct GroupId(
+    /// The engine cache-group index.
+    u32,
+);
 
 impl GroupId {
     /// Creates a group ID.
@@ -57,12 +72,16 @@ pub enum CacheMedium {
     /// A storage-backed cache tier.
     Storage,
     /// A medium introduced by a newer engine or connector.
-    Other(Box<str>),
+    Other(
+        /// The unrecognized wire value.
+        Box<str>,
+    ),
     /// An event that did not identify its storage medium.
     Unspecified,
 }
 
 impl From<Option<String>> for CacheMedium {
+    /// Maps the optional vLLM medium name into a stable domain value.
     fn from(value: Option<String>) -> Self {
         match value.as_deref() {
             Some("GPU") => Self::Gpu,
@@ -86,7 +105,7 @@ pub struct KvCacheSpec {
 /// One validated stored cache block.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredBlock {
-    /// The engine identity for event ancestry and removal.
+    /// The engine identity used for parent lookup and removal.
     pub engine_hash: EngineBlockHash,
     /// Exactly one complete block of token IDs.
     pub token_ids: Box<[TokenId]>,
@@ -134,9 +153,15 @@ pub struct RemovedBlockBatch {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CacheEvent {
     /// One or more blocks became resident.
-    BlockStored(StoredBlockBatch),
+    BlockStored(
+        /// The stored blocks and their shared metadata.
+        StoredBlockBatch,
+    ),
     /// One or more physical blocks were removed.
-    BlockRemoved(RemovedBlockBatch),
+    BlockRemoved(
+        /// The removed block identities and their shared metadata.
+        RemovedBlockBatch,
+    ),
     /// The endpoint cleared its complete cache state.
     AllBlocksCleared,
 }

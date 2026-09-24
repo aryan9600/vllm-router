@@ -6,12 +6,24 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
+serde_yaml.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+zeromq.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true
-

@@ -1,4 +1,7 @@
-//! `MessagePack` decoding and domain validation.
+//! `MessagePack` conversion and cache-event validation.
+//!
+//! [`decode_event_batch`] rejects malformed wire data before it reaches router state. The encoder
+//! performs the reverse conversion for the mock event publisher and corpus replay tools.
 
 use thiserror::Error;
 
@@ -6,14 +9,21 @@ use crate::event::{
     CacheEvent, CacheMedium, EngineBlockHash, EventBatch, GroupId, KvCacheSpec, RemovedBlockBatch,
     StoredBlock, StoredBlockBatch, TokenId,
 };
-use crate::wire::{WireCacheEvent, WireEngineBlockHash, WireEventBatch};
+use crate::wire::{
+    EncodedCacheEvent, EncodedEngineBlockHash, EncodedEventBatch, WireCacheEvent,
+    WireEngineBlockHash, WireEventBatch,
+};
 
 /// A `MessagePack` or event-shape error.
 #[derive(Debug, Error)]
 pub enum DecodeError {
     /// The payload is not a valid vLLM `MessagePack` batch.
     #[error("failed to decode vLLM MessagePack: {0}")]
-    MessagePack(#[from] rmp_serde::decode::Error),
+    MessagePack(
+        /// The `MessagePack` decoder failure.
+        #[from]
+        rmp_serde::decode::Error,
+    ),
     /// One event has an invalid relationship between its fields.
     #[error("event {index} is invalid: {source}")]
     InvalidEvent {
@@ -24,6 +34,17 @@ pub enum DecodeError {
         source: EventValidationError,
     },
 }
+
+/// A failure while encoding a validated event batch.
+///
+/// Development and test support only.
+#[derive(Debug, Error)]
+#[error("failed to encode vLLM MessagePack: {0}")]
+pub struct EncodeError(
+    /// The `MessagePack` encoder failure.
+    #[from]
+    rmp_serde::encode::Error,
+);
 
 /// A structural error in a decoded cache event.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -86,6 +107,23 @@ pub fn decode_event_batch(payload: &[u8]) -> Result<EventBatch, DecodeError> {
     })
 }
 
+/// Encodes one validated event batch in the vLLM `KVEventBatch` wire shape.
+///
+/// Development and test support only.
+///
+/// # Errors
+///
+/// Returns [`EncodeError`] if `MessagePack` serialization fails.
+pub fn encode_event_batch(batch: &EventBatch) -> Result<Vec<u8>, EncodeError> {
+    let wire = EncodedEventBatch {
+        timestamp: batch.timestamp,
+        events: batch.events.iter().map(EncodedCacheEvent::from).collect(),
+        data_parallel_rank: batch.data_parallel_rank,
+    };
+    Ok(rmp_serde::to_vec_named(&wire)?)
+}
+
+/// Converts one decoded wire event into its validated domain representation.
 fn convert_event(event: WireCacheEvent) -> Result<CacheEvent, EventValidationError> {
     match event {
         WireCacheEvent::BlockStored {
@@ -133,21 +171,35 @@ fn convert_event(event: WireCacheEvent) -> Result<CacheEvent, EventValidationErr
     }
 }
 
+/// The wire fields needed to validate and assemble one stored-block event.
 struct StoredEventFields {
+    /// Opaque engine hashes for the stored blocks.
     block_hashes: Vec<WireEngineBlockHash>,
+    /// The engine hash that precedes the first stored block.
     parent_block_hash: Option<WireEngineBlockHash>,
+    /// Flattened token IDs for all stored blocks.
     token_ids: Vec<u32>,
+    /// Number of token IDs in each stored block.
     block_size: u32,
+    /// Optional numeric `LoRA` identity.
     lora_id: Option<i64>,
+    /// Optional cache-medium name.
     medium: Option<String>,
+    /// Optional stable `LoRA` name.
     lora_name: Option<String>,
+    /// Optional engine hash inputs aligned with stored blocks.
     extra_keys: Option<Vec<Option<rmpv::Value>>>,
+    /// Optional cache-group index.
     group_idx: Option<u32>,
+    /// Optional cache-specification type name.
     kv_cache_spec_kind: Option<String>,
+    /// Optional cache sliding-window size.
     kv_cache_spec_sliding_window: Option<u32>,
+    /// Optional external storage location.
     locality: Option<String>,
 }
 
+/// Validates stored-block field relationships and builds the domain event.
 fn convert_stored_event(fields: StoredEventFields) -> Result<CacheEvent, EventValidationError> {
     if fields.block_hashes.is_empty() {
         return Err(EventValidationError::EmptyStoredEvent);
@@ -214,10 +266,84 @@ fn convert_stored_event(fields: StoredEventFields) -> Result<CacheEvent, EventVa
 }
 
 impl From<WireEngineBlockHash> for EngineBlockHash {
+    /// Preserves either supported engine-hash representation.
     fn from(value: WireEngineBlockHash) -> Self {
         match value {
             WireEngineBlockHash::Integer(value) => Self::Integer(value),
             WireEngineBlockHash::Bytes(value) => Self::Bytes(value.into_vec().into_boxed_slice()),
         }
+    }
+}
+
+impl From<&EngineBlockHash> for EncodedEngineBlockHash {
+    /// Converts a domain hash into its serializable representation.
+    fn from(value: &EngineBlockHash) -> Self {
+        match value {
+            EngineBlockHash::Integer(value) => Self::Integer(*value),
+            EngineBlockHash::Bytes(value) => Self::Bytes(value.to_vec().into()),
+        }
+    }
+}
+
+impl From<&CacheEvent> for EncodedCacheEvent {
+    /// Flattens a validated event into the vLLM wire shape.
+    fn from(value: &CacheEvent) -> Self {
+        match value {
+            CacheEvent::BlockStored(stored) => Self::BlockStored {
+                block_hashes: stored
+                    .blocks
+                    .iter()
+                    .map(|block| EncodedEngineBlockHash::from(&block.engine_hash))
+                    .collect(),
+                parent_block_hash: stored
+                    .parent_hash
+                    .as_ref()
+                    .map(EncodedEngineBlockHash::from),
+                token_ids: stored
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.token_ids.iter().map(|token| token.get()))
+                    .collect(),
+                block_size: stored.block_size,
+                lora_id: stored.lora_id,
+                medium: medium_name(&stored.medium),
+                lora_name: stored.lora_name.as_deref().map(str::to_owned),
+                extra_keys: Some(
+                    stored
+                        .blocks
+                        .iter()
+                        .map(|block| block.extra_key.clone())
+                        .collect(),
+                ),
+                group_idx: Some(stored.group_id.get()),
+                kv_cache_spec_kind: stored.cache_spec.as_ref().map(|spec| spec.kind.to_string()),
+                kv_cache_spec_sliding_window: stored
+                    .cache_spec
+                    .as_ref()
+                    .and_then(|spec| spec.sliding_window),
+                locality: stored.locality.as_deref().map(str::to_owned),
+            },
+            CacheEvent::BlockRemoved(removed) => Self::BlockRemoved {
+                block_hashes: removed
+                    .engine_hashes
+                    .iter()
+                    .map(EncodedEngineBlockHash::from)
+                    .collect(),
+                medium: medium_name(&removed.medium),
+                group_idx: Some(removed.group_id.get()),
+                locality: removed.locality.as_deref().map(str::to_owned),
+            },
+            CacheEvent::AllBlocksCleared => Self::AllBlocksCleared {},
+        }
+    }
+}
+
+fn medium_name(medium: &CacheMedium) -> Option<String> {
+    match medium {
+        CacheMedium::Gpu => Some("GPU".to_owned()),
+        CacheMedium::Cpu => Some("CPU".to_owned()),
+        CacheMedium::Storage => Some("STORAGE".to_owned()),
+        CacheMedium::Other(value) => Some(value.to_string()),
+        CacheMedium::Unspecified => None,
     }
 }

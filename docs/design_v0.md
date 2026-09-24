@@ -1,7 +1,7 @@
 # RFC: prefix-cache-router — Cache-Locality-Aware Routing for Distributed LLM Inference
 
 **Status:** Proposed
-**Scope:** MVP design and evaluation plan
+**Scope:** Router architecture and implementation plan
 **Implementation:** Rust (tokio, hyper 1.x, tower)
 
 ---
@@ -73,8 +73,6 @@ routing algorithm. Its engineering contributions are specific and narrow:
    single replica.
 4. Degrade safely under missing, delayed, or stale events: incorrect locality information may
    reduce performance but must never change model output.
-5. Produce a trace-driven, reproducible evaluation against round-robin, least-load, session
-   affinity, cache-affinity-only, and llm-d-equivalent baselines.
 
 ### 3.2 Non-goals
 
@@ -213,11 +211,10 @@ The router's tokenization must not diverge from the engine's. A one-token differ
 in the prefix changes every downstream chained key and zeroes the hit rate.
 
 Tokenization runs in-process via the `tokenizers` crate, loading the same `tokenizer.json` and
-chat template as the engine. A **divergence assertion harness** gates all correctness and
-performance claims: in test mode, each payload is tokenized both in-process and by a reference
-GPU-less vLLM render endpoint, and any token-sequence mismatch fails the run. The harness
-executes over the full evaluation trace corpus before any benchmark result is considered
-valid.
+chat template as the engine. A **divergence assertion harness** gates the cache-aware path: in
+test mode, each payload is tokenized both in-process and by a reference GPU-less vLLM render
+endpoint, and any token-sequence mismatch fails the run. The harness executes over the complete
+validation corpus before the cache-aware path is enabled.
 
 A configuration flag delegates tokenization to the vLLM render endpoint at request time for
 templates the in-process path cannot reproduce, trading a network round trip on the hot path
@@ -431,14 +428,9 @@ from the same event stream.
 ### 8.5 Concurrency
 
 The hot path is read-heavy; ingestion is write-heavy under cache churn, and a `BlockStored`
-batch touches many keys at once. `DashMap` sharding serves both, with shard contention and
-read-path tail latency under write bursts measured directly.
-
-Where sharded-lock tail latency exceeds the hot-path budget, the index switches to
-epoch-based snapshots: a new immutable generation is built in the state plane and published
-through `ArcSwap`, giving readers a wait-free consistent view at the cost of bounded staleness
-and higher write amplification. Both modes are implemented and selectable, and the comparison
-is a reported result.
+batch touches many keys at once. The residency index uses `DashMap` sharding. Ingestion updates
+only the shards for keys in an event, and prefix walks read only the shards for the request keys.
+Shard contention and request-path latency are exposed as operational metrics.
 
 ---
 
@@ -452,11 +444,10 @@ A tiered policy, evaluated in order. Each tier narrows the candidate set; no tie
 3. Pressure       — drop endpoints above the KV-utilization or queue-depth high-water mark.
                     Bypassed only when it would empty the set, in which case all endpoints
                     are retained and tier 5 governs.
-4. Affinity       — score by effective match (§8.2). Retain endpoints within
-                    (1 − affinity_band) of the maximum. If the maximum falls below
-                    min_match_tokens, the request is treated as cold and all endpoints
-                    surviving tier 3 are retained.
-5. Load           — among survivors, Power-of-Two-Choices on in-flight token load
+4. Affinity       — score by effective match (§8.2). If no endpoint has a known reusable
+                    prefix, use round-robin across the endpoints that survived tier 3.
+                    Otherwise, retain endpoints within (1 − affinity_band) of the maximum.
+5. Load           — among warm survivors, use Power-of-Two-Choices on in-flight token load
                     (reported + router-local reservations).
 ```
 
@@ -470,13 +461,15 @@ fn pick(&self, req: &CanonicalRequest) -> Result<EndpointId, RouteError> {
     let candidates  = if unpressured == 0 { candidates } else { unpressured };  // tier 3
 
     let matches = self.index.longest_contiguous_prefixes(&req.block_keys, candidates);
-    let warm    = self.affinity_band(&matches, req.block_size, self.cfg.affinity_band,
-                                     self.cfg.min_match_tokens);                // tier 4
-    let pool    = if warm == 0 { candidates } else { warm };
-
-    let chosen = power_of_two_choices(pool, |e| {              // tier 5
-        loads.in_flight_tokens(e) + self.reservations.pending_tokens(e)
-    });
+    let warm = self.affinity_band(&matches, req.block_size, self.cfg.affinity_band,
+                                  self.cfg.min_match_tokens);                   // tier 4
+    let chosen = if warm == 0 {
+        self.cold_fallback.next(candidates)                                    // cold path
+    } else {
+        power_of_two_choices(warm, |e| {                                       // tier 5
+            loads.in_flight_tokens(e) + self.reservations.pending_tokens(e)
+        })
+    };
 
     self.reservations.add(chosen, req);
     self.index.speculate(chosen, &req.block_keys, self.cfg.speculative_ttl);
@@ -513,10 +506,10 @@ Three layered defenses:
 |---|---|---|
 | Dropped events (HWM exceeded) | Sequence gap | Replay the missing range; on failure, escalate to endpoint invalidation |
 | Delayed events | `last_seen` age | Confidence decays with age (§8.2); no hard invalidation |
-| Worker restart | Subscriber reconnect | Bump `endpoint_epoch`, drop reverse-indexed entries, route load-only until events resume |
+| Worker restart | Subscriber reconnect | Bump `endpoint_epoch`, drop reverse-indexed entries, and use the normal cold fallback until events resume |
 | `AllBlocksCleared` | Explicit event | Atomically clear confirmed and speculative masks for that endpoint |
-| Router restart | Cold start | Empty index, load-only routing, rebuild from the event stream |
-| Metrics stale | Scrape age threshold | Stop trusting reported load, retain local reservations, fail closed to conservative load-only routing |
+| Router restart | Cold start | Rebuild the empty index while requests use round-robin fallback |
+| Metrics stale | Scrape age threshold | Ignore reported load, retain local reservations, and use round-robin for cold requests |
 | Endpoint fails mid-request | Connection error or 5xx | Retry only before response bytes are committed; after the first byte, propagate a streaming failure |
 | Index memory pressure | Bounded-LRU watermark | Evict by confidence and age; missing metadata degrades to a predicted miss |
 
@@ -585,55 +578,30 @@ aggregate prefix-cache hit-rate metrics with coarser attribution.
 
 ---
 
-## 13. Evaluation
+## 13. Validation
 
-### 13.1 Baselines
+### 13.1 Scenarios
 
-1. **Round-robin** — the naive Service control.
-2. **Least outstanding requests.**
-3. **Session affinity** — consistent hash on conversation id. The cheap approximation that
-   often performs well and must be beaten honestly.
-4. **Cache-affinity-only argmin** — no load awareness; demonstrates the hotspot failure mode.
-5. **llm-d-equivalent weighted scorer** — normalized cache score, KV-utilization score, and
-   queue score combined by tuned weights. The primary comparison.
+- **Multi-turn chat** — verifies reuse of a long shared system prompt across conversation turns.
+- **RAG** — verifies reuse of a shared document prefix with distinct query suffixes.
+- **Agentic** — verifies incremental tokenization with a long tool-schema prelude.
+- **Unique prompts** — verifies the round-robin fallback when no prefix residency is known.
+- **Hot-prefix burst** — verifies pressure filtering, reservations, and hotspot avoidance.
 
-### 13.2 Workloads
+### 13.2 Signals
 
-- **Multi-turn chat** — long shared system prompt, branching conversation trees, realistic
-  think time. The design's best case; it must win here.
-- **RAG** — large shared document prefix, distinct query suffixes.
-- **Agentic** — long tool-schema prelude, high turn count, short deltas. Stresses incremental
-  tokenization.
-- **Unique prompts, no sharing** — required. The design must degrade gracefully to load
-  balancing, and any regression against least-load is reported.
-- **Hot-prefix burst** — sudden concentration on one prefix. Directly exercises §9.1.
-
-### 13.3 Metrics
-
-Primary: **TTFT p50/p95/p99 at matched throughput** and **goodput** (requests meeting a TTFT
-SLO). Secondary: engine-reported prefix-cache hit rate, load imbalance (coefficient of
-variation across replicas), router added latency, index accuracy, tier-decision distribution.
-
-### 13.4 Methodology
-
-- Fixed seeds; pinned vLLM version and image digest; recorded engine flags.
-- Warm-up discarded; steady-state measurement window.
-- Multiple runs with confidence intervals.
-- **Sensitivity sweep** over `affinity_band`, `min_match_tokens`, `w_spec`, `τ`,
-  `speculative_ttl`, and pressure thresholds, alongside the equivalent sweep over baseline
-  scorer weights.
-- The tokenizer divergence assertion (§6.1) must pass over the trace corpus, or results are
-  void.
+Validation records engine-reported prefix-cache hits, endpoint load, router latency, index
+accuracy, and tier decisions. The tokenizer divergence assertion (§6.1) must pass over the
+validation corpus before cache-aware routing is enabled.
 
 ---
 
 ## 14. Milestones
 
-Six milestones. M0 exists because the project has a single load-bearing external dependency —
+Five milestones. M0 exists because the project has a single load-bearing external dependency —
 that vLLM actually publishes usable KV events in the target environment — and the cost of
 discovering that late is the whole project. Everything through M4 is developed against mock
-replicas; real engines are used for contract verification (M0), tokenizer fidelity (M3), and
-final measurement (M5).
+replicas; real engines are used for contract verification (M0) and tokenizer fidelity (M3).
 
 ---
 
@@ -674,8 +642,7 @@ everything else is tested against.
 
 ### M1 — Data path skeleton
 
-A correct, fast, transparent proxy with no intelligence. Establishes the latency floor that
-all later routing work is measured against.
+A correct, fast, transparent proxy that provides the forwarding path for cache-aware routing.
 
 **Deliverables**
 
@@ -683,7 +650,7 @@ all later routing work is measured against.
   forwarded byte-identically without re-serialization.
 - SSE streaming passthrough with no buffering and no added chunk boundaries.
 - Endpoint registry: configuration loading, health checking, epoch assignment on connect.
-- Round-robin selection — also serves as evaluation baseline #1.
+- Round-robin fallback for requests with no known prefix residency.
 - Prometheus `/metrics` scaffold, structured logging, graceful shutdown.
 - Retry semantics per §10.1: retry before response bytes are committed, propagate a streaming
   failure afterward.
@@ -744,8 +711,7 @@ results are meaningless.
   stamps, confidence decay (§8.2).
 - Prefix walk with early termination (§8.3).
 - Rendered-prefix cache and incremental multi-turn tokenization with strict-prefix fallback.
-- Both concurrency modes implemented and selectable: sharded `DashMap` and `ArcSwap`
-  snapshot (§8.5).
+- Sharded `DashMap` residency storage (§8.5).
 
 **Exit criteria**
 
@@ -758,8 +724,6 @@ results are meaningless.
    confirming the §4.4 contiguity rule is enforced.
 5. Incremental tokenization produces token sequences identical to the full path, or correctly
    falls back when the rendered prefix is not a strict prefix.
-6. Both concurrency modes pass the same correctness suite; their tail-latency comparison is
-   recorded as a result.
 
 ---
 
@@ -767,69 +731,32 @@ results are meaningless.
 
 **Deliverables**
 
-- The five-tier policy (§9) behind a `Router` trait.
+- The five-tier cache-aware policy (§9).
 - Confidence decay with `τ` parameterized on KV utilization.
-- Affinity band, `min_match_tokens` cold-request path, Power-of-Two-Choices on in-flight
-  token load.
+- Affinity band, round-robin cold path, and Power-of-Two-Choices on warm candidates using
+  in-flight token load.
 - Speculative indexing with TTL, and confirmation/expiry accounting.
 - Tier instrumentation (`pcr_tier_narrowed_total`).
-- **All five evaluation baselines implemented behind the same trait**, so comparison is a
-  configuration change rather than a separate build.
 
 **Exit criteria**
 
-1. Under a hot-prefix burst, no replica exceeds a configured share of traffic — and the
-   cache-affinity-only baseline, run identically, does exceed it. Demonstrating the failure
-   mode is part of the criterion.
+1. Under a hot-prefix burst, no replica exceeds the configured traffic-share limit.
 2. Tier distribution shows affinity deciding a substantial fraction of routes on
    shared-prefix workloads and approximately none on unique-prompt workloads.
-3. Unique-prompt workload performance is within noise of the least-load baseline, confirming
-   graceful degradation.
+3. Unique-prompt requests use round-robin across healthy, unpressured endpoints.
 4. Property test: the pressure filter never empties the candidate set.
 5. Speculative TTL calibrated against the measured routing-to-first-`BlockStored` interval
    rather than left at its default.
 
 ---
 
-### M5 — Evaluation and writeup
-
-**Deliverables**
-
-- Trace generator for all five workloads (§13.2), including the adversarial unique-prompt
-  and hot-prefix-burst cases.
-- **Open-loop** load generator with a fixed arrival process. Closed-loop generation hides
-  queueing delay and would flatter every routing policy equally, invalidating comparison.
-- Benchmark orchestration against 2–4 real GPU-backed replicas.
-- Sensitivity sweep over `affinity_band`, `min_match_tokens`, `w_spec`, `τ`,
-  `speculative_ttl`, and pressure thresholds, plus the equivalent sweep over baseline scorer
-  weights.
-- Writeup with methodology, results, and reproduction instructions.
-
-**Exit criteria**
-
-1. All five baselines run against all five workloads, at least three runs each, with
-   confidence intervals.
-2. Divergence harness passes on the evaluation corpus — a hard gate; without it the numbers
-   are void.
-3. Sensitivity sweep complete, with the configuration-sensitivity comparison against baselines
-   reported.
-4. Negative and null results included, specifically the unique-prompt workload and any
-   workload where session affinity is competitive (§15.4).
-5. Reproduction instructions with pinned image digests, engine flags, seeds, and hardware.
-
----
-
 ### Sequencing notes
 
 M0 and M1 are independent and can proceed in either order. M2 depends on M0's mock and
-fixture corpus. M3 depends on M1 only for the request plumbing. M4 depends on M2 and M3. M5
-depends on everything.
+fixture corpus. M3 depends on M1 only for the request plumbing. M4 depends on M2 and M3.
 
-If the schedule compresses, the correct things to cut are the `ArcSwap` concurrency mode
-(M3), incremental tokenization (M3), and the number of sensitivity sweep points (M5). The
-things that must not be cut are the divergence harness (M3) and the adversarial workload
-(M5): the first determines whether any result is real, and the second determines whether the
-result is honest.
+If the schedule compresses, incremental tokenization can be deferred. The divergence harness
+must remain because it determines whether router keys match the engine token stream.
 
 ---
 
@@ -844,16 +771,11 @@ result is honest.
 3. **Confidence-decay parameters.** `τ` and `w_spec` are empirical and hardware-dependent. They
    are fit from observed disagreement between predicted matches and engine-reported hits, not
    shipped as constants.
-4. **Session affinity may be competitive.** For strictly conversational traffic, consistent
-   hashing on conversation id captures much of the available reuse at near-zero complexity.
-   The evaluation must establish where the index-driven approach justifies its cost —
-   cross-conversation shared prefixes, RAG, and agent preludes are the expected answer, and a
-   null result on pure chat is a legitimate finding.
-5. **Event volume at scale.** Token IDs in every event are inexpensive at four replicas; at a
+4. **Event volume at scale.** Token IDs in every event are inexpensive at four replicas; at a
    hundred replicas with high churn, ingestion may saturate before routing does. The
    hash-recompute path (§4.1) is the escape hatch, and the crossover point is measured rather
    than assumed.
-6. **Multi-router convergence.** Independent routers subscribed to all endpoints converge on
+5. **Multi-router convergence.** Independent routers subscribed to all endpoints converge on
    residency but not on speculative state or reservations, so they can collectively herd onto
    the same warm replica. Resolving this requires either shared reservation state or
    deliberate per-router jitter.

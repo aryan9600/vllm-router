@@ -228,7 +228,7 @@ retain exact request body bytes
 read healthy endpoint snapshot
       │
       ▼
-round-robin selection
+round-robin cold-path fallback
       │
       ▼
 remove hop-by-hop headers
@@ -272,23 +272,24 @@ struct EndpointState {
 The registry publishes immutable snapshots. The request path does not wait for a health task to
 release a state lock.
 
-All routing policies use one interface. M1 supplies round-robin selection. Cache-aware and
-evaluation policies are added in M4 without changing the proxy.
+The cache-aware selector uses the residency index when it has a reusable prefix. When no prefix
+residency is known, it uses round-robin across the healthy endpoint snapshot. This fallback is an
+internal part of the router, not a configurable routing strategy.
 
-## 8. Engine ancestry
+## 8. Engine block index
 
 The live vLLM test showed that an extension event contains only new token blocks and an opaque
-parent engine hash. The router therefore keeps an event-ancestry translation map:
+parent engine hash. The router therefore keeps an engine-block index:
 
 ```rust
-struct EngineHashEntry {
+struct EngineBlockRecord {
     router_key: BlockKey,
     resident_copies: u32,
 }
 
-type EngineHashIndex = HashMap<
+type EngineBlockIndex = HashMap<
     (EndpointId, Epoch, GroupId, EngineBlockHash),
-    EngineHashEntry,
+    EngineBlockRecord,
 >;
 ```
 
@@ -331,15 +332,30 @@ health:
 retry:
   max_attempts: 2
 
+state:
+  replay_timeout: 2s
+  replay_max_events: 4096
+  reconnect_delay: 250ms
+  metrics_interval: 1s
+  metrics_timeout: 500ms
+  reservation_ttl: 30s
+
+cache_namespace:
+  model_revision: Qwen/Qwen2.5-0.5B-Instruct
+  tokenizer_revision: main
+  tokenizer_path: /models/qwen/tokenizer.json
+  block_size: 16
+
 endpoints:
   - id: qwen-0
     base_url: http://127.0.0.1:8001
     health_path: /health
     kv_events: tcp://127.0.0.1:5557
     kv_replay: tcp://127.0.0.1:5558
+    kv_topic: qwen
 ```
 
-M1 loads configuration once at startup. Dynamic reload is outside M0 and M1.
+The router loads configuration once at startup. Dynamic reload is not supported.
 
 ## 11. Test layers
 
@@ -362,6 +378,5 @@ graceful shutdown, and the real Metal corpus through the Rust decoder.
 6. Implement the mock HTTP and fault surfaces.
 7. Implement YAML configuration and endpoint health.
 8. Implement the transparent Hyper proxy.
-9. Implement round-robin routing and retry.
+9. Implement the round-robin cold-path fallback and retry.
 10. Add metrics, logging, shutdown, and integration tests.
-

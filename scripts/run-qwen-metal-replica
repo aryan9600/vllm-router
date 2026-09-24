@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 4 ]; then
+    echo "usage: $0 HTTP_PORT EVENT_PORT REPLAY_PORT TOPIC" >&2
+    exit 2
+fi
+
+http_port=$1
+event_port=$2
+replay_port=$3
+topic=$4
+python_bin=${VLLM_PYTHON:-.venv/bin/python}
+model=${VLLM_MODEL:-Qwen/Qwen2.5-0.5B-Instruct}
+kv_config=$(printf \
+    '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:%s",'\
+'"replay_endpoint":"tcp://127.0.0.1:%s","buffer_steps":1000,"topic":"%s"}' \
+    "$event_port" "$replay_port" "$topic")
+
+exec env \
+    PYTHONHASHSEED=0 \
+    VLLM_SERVER_DEV_MODE=1 \
+    VLLM_METAL_USE_PAGED_ATTENTION=1 \
+    "$python_bin" -m vllm.entrypoints.cli.main serve "$model" \
+    --host 127.0.0.1 \
+    --port "$http_port" \
+    --max-model-len 128 \
+    --block-size 16 \
+    --num-gpu-blocks-override 8 \
+    --enable-prefix-caching \
+    --prefix-caching-hash-algo sha256_cbor \
+    --kv-events-config "$kv_config" \
+    --disable-uvicorn-access-log

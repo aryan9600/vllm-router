@@ -1,0 +1,425 @@
+//! Strict YAML loading and conversion into validated runtime configuration.
+//!
+//! [`RouterConfig::load`] reads a file and [`RouterConfig::parse`] accepts an in-memory document.
+//! Both paths reject unknown fields, empty identities, invalid URLs, and unsafe zero limits before
+//! any listener or background task starts.
+
+use std::collections::HashSet;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de;
+use thiserror::Error;
+
+use crate::endpoint::Endpoint;
+
+/// Router configuration loading or validation error.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// The YAML file could not be read.
+    #[error("configuration I/O failed: {0}")]
+    Io(
+        /// The file-system failure.
+        #[from]
+        std::io::Error,
+    ),
+    /// The YAML document is invalid.
+    #[error("configuration YAML failed: {0}")]
+    Yaml(
+        /// The YAML syntax or schema failure.
+        #[from]
+        serde_yaml::Error,
+    ),
+    /// No endpoints were configured.
+    #[error("configuration must contain at least one endpoint")]
+    NoEndpoints,
+    /// An endpoint identifier occurs more than once.
+    #[error("duplicate endpoint ID: {0}")]
+    DuplicateEndpoint(
+        /// The repeated endpoint identifier.
+        String,
+    ),
+    /// An endpoint URL is invalid.
+    #[error("endpoint {id} has an invalid base URL: {source}")]
+    InvalidEndpointUrl {
+        /// The configured endpoint ID.
+        id: String,
+        /// The URI parser failure.
+        source: http::uri::InvalidUri,
+    },
+    /// Only plain HTTP upstream endpoints are supported.
+    #[error("endpoint {0} must use an http URL with an authority")]
+    UnsupportedEndpointUrl(
+        /// The endpoint with an unsupported URL.
+        String,
+    ),
+    /// A numeric setting is zero.
+    #[error("configuration value {0} must be greater than zero")]
+    ZeroValue(
+        /// The invalid configuration field name.
+        &'static str,
+    ),
+    /// A required text setting is empty.
+    #[error("configuration value {0} must not be empty")]
+    EmptyValue(
+        /// The invalid configuration field name.
+        &'static str,
+    ),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigDocument {
+    listen: SocketAddr,
+    health: HealthDocument,
+    retry: RetryDocument,
+    state: StatePlaneDocument,
+    cache_namespace: CacheNamespaceDocument,
+    endpoints: Vec<EndpointDocument>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthDocument {
+    #[serde(deserialize_with = "deserialize_duration")]
+    interval: Duration,
+    #[serde(deserialize_with = "deserialize_duration")]
+    timeout: Duration,
+    failure_threshold: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryDocument {
+    max_attempts: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatePlaneDocument {
+    #[serde(deserialize_with = "deserialize_duration")]
+    replay_timeout: Duration,
+    replay_max_events: usize,
+    #[serde(deserialize_with = "deserialize_duration")]
+    reconnect_delay: Duration,
+    #[serde(deserialize_with = "deserialize_duration")]
+    metrics_interval: Duration,
+    #[serde(deserialize_with = "deserialize_duration")]
+    metrics_timeout: Duration,
+    #[serde(deserialize_with = "deserialize_duration")]
+    reservation_ttl: Duration,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheNamespaceDocument {
+    model_revision: String,
+    tokenizer_revision: String,
+    tokenizer_path: PathBuf,
+    block_size: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointDocument {
+    id: String,
+    base_url: String,
+    #[serde(default = "default_health_path")]
+    health_path: String,
+    kv_events: String,
+    kv_replay: String,
+    kv_topic: String,
+}
+
+/// Validated health-check settings.
+#[derive(Clone, Copy, Debug)]
+pub struct HealthConfig {
+    /// Time between health cycles.
+    pub interval: Duration,
+    /// Per-request timeout.
+    pub timeout: Duration,
+    /// Consecutive failures needed to mark an endpoint unhealthy.
+    pub failure_threshold: u32,
+}
+
+/// Validated retry settings.
+#[derive(Clone, Copy, Debug)]
+pub struct RetryConfig {
+    /// Maximum distinct upstream attempts for one request.
+    pub max_attempts: usize,
+}
+
+/// Event recovery and background state settings.
+#[derive(Clone, Copy, Debug)]
+pub struct StatePlaneConfig {
+    /// Maximum time for one replay operation.
+    pub replay_timeout: Duration,
+    /// Maximum number of events accepted from one replay operation.
+    pub replay_max_events: usize,
+    /// Delay before an event worker reconnects.
+    pub reconnect_delay: Duration,
+    /// Time between endpoint metrics scrapes.
+    pub metrics_interval: Duration,
+    /// Maximum time for one endpoint metrics scrape.
+    pub metrics_timeout: Duration,
+    /// Maximum lifetime of a local work reservation.
+    pub reservation_ttl: Duration,
+}
+
+/// Stable model and tokenizer identity for router cache keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CacheNamespaceConfig {
+    /// Model revision shared by all endpoints.
+    pub model_revision: Box<str>,
+    /// Tokenizer revision shared by all endpoints.
+    pub tokenizer_revision: Box<str>,
+    /// Local `tokenizer.json` used for request canonicalization.
+    pub tokenizer_path: PathBuf,
+    /// Number of tokens in each engine cache block.
+    pub block_size: u32,
+}
+
+/// Complete validated startup configuration.
+#[derive(Clone, Debug)]
+pub struct RouterConfig {
+    /// Router HTTP listen address.
+    pub listen: SocketAddr,
+    /// Health-check settings.
+    pub health: HealthConfig,
+    /// Retry settings.
+    pub retry: RetryConfig,
+    /// State-plane settings.
+    pub state: StatePlaneConfig,
+    /// Cache-key namespace identity.
+    pub cache_namespace: CacheNamespaceConfig,
+    /// Configured endpoints.
+    pub endpoints: Vec<Endpoint>,
+}
+
+impl RouterConfig {
+    /// Reads and validates one YAML file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the file cannot be read, parsed, or validated.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::parse(&fs::read_to_string(path)?)
+    }
+
+    /// Parses and validates one YAML document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the document is not valid.
+    pub fn parse(document: &str) -> Result<Self, ConfigError> {
+        let document: ConfigDocument = serde_yaml::from_str(document)?;
+        validate(document)
+    }
+}
+
+/// Validates cross-field constraints and creates endpoint domain objects.
+fn validate(document: ConfigDocument) -> Result<RouterConfig, ConfigError> {
+    if document.endpoints.is_empty() {
+        return Err(ConfigError::NoEndpoints);
+    }
+    if document.health.failure_threshold == 0 {
+        return Err(ConfigError::ZeroValue("health.failure_threshold"));
+    }
+    if document.health.interval.is_zero() {
+        return Err(ConfigError::ZeroValue("health.interval"));
+    }
+    if document.health.timeout.is_zero() {
+        return Err(ConfigError::ZeroValue("health.timeout"));
+    }
+    if document.retry.max_attempts == 0 {
+        return Err(ConfigError::ZeroValue("retry.max_attempts"));
+    }
+    validate_state_plane(&document.state)?;
+    let cache_namespace = validate_cache_namespace(document.cache_namespace)?;
+
+    let mut identifiers = HashSet::with_capacity(document.endpoints.len());
+    let mut endpoints = Vec::with_capacity(document.endpoints.len());
+    for endpoint in document.endpoints {
+        if endpoint.kv_events.trim().is_empty() {
+            return Err(ConfigError::EmptyValue("endpoints[].kv_events"));
+        }
+        if endpoint.kv_replay.trim().is_empty() {
+            return Err(ConfigError::EmptyValue("endpoints[].kv_replay"));
+        }
+        if endpoint.kv_topic.is_empty() {
+            return Err(ConfigError::EmptyValue("endpoints[].kv_topic"));
+        }
+        if !identifiers.insert(endpoint.id.clone()) {
+            return Err(ConfigError::DuplicateEndpoint(endpoint.id));
+        }
+        let base_url: http::Uri =
+            endpoint
+                .base_url
+                .parse()
+                .map_err(|source| ConfigError::InvalidEndpointUrl {
+                    id: endpoint.id.clone(),
+                    source,
+                })?;
+        if base_url.scheme_str() != Some("http") || base_url.authority().is_none() {
+            return Err(ConfigError::UnsupportedEndpointUrl(endpoint.id));
+        }
+        endpoints.push(Endpoint::new(
+            endpoint.id,
+            base_url,
+            endpoint.health_path,
+            endpoint.kv_events,
+            endpoint.kv_replay,
+            endpoint.kv_topic,
+        ));
+    }
+
+    Ok(RouterConfig {
+        listen: document.listen,
+        health: HealthConfig {
+            interval: document.health.interval,
+            timeout: document.health.timeout,
+            failure_threshold: document.health.failure_threshold,
+        },
+        retry: RetryConfig {
+            max_attempts: document.retry.max_attempts,
+        },
+        state: StatePlaneConfig {
+            replay_timeout: document.state.replay_timeout,
+            replay_max_events: document.state.replay_max_events,
+            reconnect_delay: document.state.reconnect_delay,
+            metrics_interval: document.state.metrics_interval,
+            metrics_timeout: document.state.metrics_timeout,
+            reservation_ttl: document.state.reservation_ttl,
+        },
+        cache_namespace,
+        endpoints,
+    })
+}
+
+/// Validates and converts the cache-key namespace.
+fn validate_cache_namespace(
+    config: CacheNamespaceDocument,
+) -> Result<CacheNamespaceConfig, ConfigError> {
+    if config.model_revision.trim().is_empty() {
+        return Err(ConfigError::EmptyValue("cache_namespace.model_revision"));
+    }
+    if config.tokenizer_revision.trim().is_empty() {
+        return Err(ConfigError::EmptyValue(
+            "cache_namespace.tokenizer_revision",
+        ));
+    }
+    if config.tokenizer_path.as_os_str().is_empty() {
+        return Err(ConfigError::EmptyValue("cache_namespace.tokenizer_path"));
+    }
+    if config.block_size == 0 {
+        return Err(ConfigError::ZeroValue("cache_namespace.block_size"));
+    }
+    Ok(CacheNamespaceConfig {
+        model_revision: config.model_revision.into_boxed_str(),
+        tokenizer_revision: config.tokenizer_revision.into_boxed_str(),
+        tokenizer_path: config.tokenizer_path,
+        block_size: config.block_size,
+    })
+}
+
+/// Rejects zero time and replay limits that could disable state recovery.
+fn validate_state_plane(config: &StatePlaneDocument) -> Result<(), ConfigError> {
+    let durations = [
+        ("state.replay_timeout", config.replay_timeout),
+        ("state.reconnect_delay", config.reconnect_delay),
+        ("state.metrics_interval", config.metrics_interval),
+        ("state.metrics_timeout", config.metrics_timeout),
+        ("state.reservation_ttl", config.reservation_ttl),
+    ];
+    for (name, value) in durations {
+        if value.is_zero() {
+            return Err(ConfigError::ZeroValue(name));
+        }
+    }
+    if config.replay_max_events == 0 {
+        return Err(ConfigError::ZeroValue("state.replay_max_events"));
+    }
+    Ok(())
+}
+
+/// Deserializes a duration string with an `ms`, `s`, or `m` suffix.
+fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    parse_duration(&value).ok_or_else(|| de::Error::custom("duration must use ms, s, or m"))
+}
+
+/// Parses supported duration units and returns `None` for any other form.
+fn parse_duration(value: &str) -> Option<Duration> {
+    if let Some(number) = value.strip_suffix("ms") {
+        return number.parse().ok().map(Duration::from_millis);
+    }
+    if let Some(number) = value.strip_suffix('s') {
+        return number.parse().ok().map(Duration::from_secs);
+    }
+    if let Some(number) = value.strip_suffix('m') {
+        return number
+            .parse::<u64>()
+            .ok()
+            .map(|minutes| Duration::from_secs(minutes.saturating_mul(60)));
+    }
+    None
+}
+
+fn default_health_path() -> String {
+    "/health".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = r"
+listen: 127.0.0.1:3000
+health:
+  interval: 1s
+  timeout: 500ms
+  failure_threshold: 2
+retry:
+  max_attempts: 2
+state:
+  replay_timeout: 2s
+  replay_max_events: 4096
+  reconnect_delay: 250ms
+  metrics_interval: 1s
+  metrics_timeout: 500ms
+  reservation_ttl: 30s
+cache_namespace:
+  model_revision: Qwen/Qwen2.5-0.5B-Instruct
+  tokenizer_revision: main
+  tokenizer_path: /models/qwen/tokenizer.json
+  block_size: 16
+endpoints:
+  - id: qwen-0
+    base_url: http://127.0.0.1:8001
+    health_path: /health
+    kv_events: tcp://127.0.0.1:5557
+    kv_replay: tcp://127.0.0.1:5558
+    kv_topic: qwen
+";
+
+    #[test]
+    fn parses_the_documented_yaml_shape() {
+        let config = RouterConfig::parse(CONFIG).expect("configuration must be valid");
+        assert_eq!(config.listen, SocketAddr::from(([127, 0, 0, 1], 3000)));
+        assert_eq!(config.health.timeout, Duration::from_millis(500));
+        assert_eq!(config.retry.max_attempts, 2);
+        assert_eq!(config.state.replay_max_events, 4096);
+        assert_eq!(
+            config.cache_namespace.model_revision.as_ref(),
+            "Qwen/Qwen2.5-0.5B-Instruct"
+        );
+        assert_eq!(config.cache_namespace.block_size, 16);
+        assert_eq!(config.endpoints[0].id().as_str(), "qwen-0");
+    }
+}

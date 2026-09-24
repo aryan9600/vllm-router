@@ -1,0 +1,141 @@
+format_version: 1
+captured_at: 2026-09-01T15:09:19.382482+05:30
+wire_corpus: wire-corpus.yaml
+
+platform:
+  os: macOS
+  version: 26.6.2
+  build: 25G83
+  architecture: arm64
+  python: 3.12.7
+
+packages:
+  vllm: 0.26.0+cpu
+  vllm_metal: 0.3.0.dev20260809035703
+  mlx: 0.32.0
+  mlx_lm: 0.31.3
+  msgspec: 0.21.1
+  pyzmq: 27.2.0
+  transformers: 5.12.1
+
+artifacts:
+  vllm:
+    repository: https://github.com/vllm-project/vllm
+    release: v0.26.0
+    wheel: vllm-0.26.0+cpu-cp312-cp312-macosx_11_0_arm64.whl
+    wheel_sha256: null
+    installed_record_sha256: ede75ee65cee3ef539b566456baedcfc8ae10e3b7cc293ecb08c3b6cc127c365
+  vllm_metal:
+    repository: https://github.com/vllm-project/vllm-metal
+    release: v0.3.0.dev20260809035703
+    wheel: vllm_metal-0.3.0.dev20260809035703-cp312-cp312-macosx_11_0_arm64.whl
+    wheel_sha256: null
+    installed_record_sha256: c3e0c5092afaa433758a8535d5c13a8f709196aca035d583252e41b5913785fc
+    release_asset_available_when_documented: false
+  model:
+    id: Qwen/Qwen2.5-0.5B-Instruct
+    revision: 7ae557604adf67be50417f59c2c2f167def9a775
+  tokenizer:
+    id: Qwen/Qwen2.5-0.5B-Instruct
+    revision: 7ae557604adf67be50417f59c2c2f167def9a775
+
+engine:
+  model: Qwen/Qwen2.5-0.5B-Instruct
+  host: 127.0.0.1
+  port: 8000
+  max_model_len: 128
+  block_size: 16
+  num_gpu_blocks_override: 8
+  prefix_caching_hash_algo: sha256_cbor
+  environment:
+    PYTHONHASHSEED: "0"
+    VLLM_SERVER_DEV_MODE: "1"
+    VLLM_METAL_USE_PAGED_ATTENTION: "1"
+    HF_HUB_OFFLINE: "1"
+
+publisher:
+  kind: zmq
+  endpoint: tcp://*:5557
+  replay_endpoint: tcp://*:5558
+  buffer_steps: 1000
+  topic_utf8: qwen
+  topic_base64: cXdlbg==
+  sequence_encoding: unsigned-64-bit-big-endian
+  replay_end_sequence_encoding: signed-64-bit-big-endian
+
+requests:
+  - action: reset_and_initial_store
+    reset_prefix_cache: true
+    prompt_fragment: "Alpha beta gamma delta epsilon zeta eta theta. "
+    repetitions: 6
+    prompt_tokens: 61
+    max_tokens: 1
+  - action: incremental_store
+    prompt_prefix_action: reset_and_initial_store
+    extension_fragment: "Iota kappa lambda mu nu xi omicron pi. "
+    extension_repetitions: 2
+    prompt_tokens: 85
+    max_tokens: 1
+  - action: eviction
+    prompt_fragment: "Red orange yellow green blue indigo violet white black gray. "
+    repetitions: 9
+    prompt_tokens: 109
+    max_tokens: 1
+  - action: final_clear
+    reset_prefix_cache: true
+    flush_prompt: OK
+    prompt_tokens: 1
+    max_tokens: 1
+
+live_frames:
+  - sequence: 0
+    action: reset_and_initial_store
+    topic_base64: cXdlbg==
+    sequence_base64: AAAAAAAAAAA=
+    payload: live/000-reset-and-initial-store.payload.b64
+    payload_sha256: f00f94d6889653123ad7fdc7263e73e1b9214719d0cdd244e4e33ab592ae3698
+    event_types: [AllBlocksCleared, BlockStored]
+  - sequence: 1
+    action: incremental_store
+    topic_base64: cXdlbg==
+    sequence_base64: AAAAAAAAAAE=
+    payload: live/001-incremental-store.payload.b64
+    payload_sha256: 5d69fb19ad0c32dcdc5e52d9eba4552d692d82e47f2f3543ecbdf32f581937f3
+    event_types: [BlockStored]
+  - sequence: 2
+    action: eviction
+    topic_base64: cXdlbg==
+    sequence_base64: AAAAAAAAAAI=
+    payload: live/002-eviction.payload.b64
+    payload_sha256: cfd513d9c1392c4af8d38fe284a0c585152f9b1104cdae8666d47be14009e5ef
+    event_types:
+      - BlockRemoved
+      - BlockRemoved
+      - BlockRemoved
+      - BlockRemoved
+      - BlockRemoved
+      - BlockStored
+  - sequence: 3
+    action: final_clear
+    topic_base64: cXdlbg==
+    sequence_base64: AAAAAAAAAAM=
+    payload: live/003-final-clear.payload.b64
+    payload_sha256: e27b381edb979d5b80e65bcdaad1253210f170392cd81e0290b54399f05ca90d
+    event_types: [AllBlocksCleared]
+
+replay:
+  request_start_sequence: 0
+  replies:
+    - sequence: 0
+      payload_matches_live_sequence: 0
+    - sequence: 1
+      payload_matches_live_sequence: 1
+    - sequence: 2
+      payload_matches_live_sequence: 2
+    - sequence: 3
+      payload_matches_live_sequence: 3
+  end_marker:
+    topic_base64: ""
+    sequence_base64: //////////8=
+    signed_sequence: -1
+    payload_base64: ""
