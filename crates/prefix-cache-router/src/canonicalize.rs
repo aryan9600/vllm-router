@@ -12,7 +12,8 @@ use thiserror::Error;
 use tokenizers::Tokenizer;
 
 use crate::config::CacheNamespaceConfig;
-use crate::state::{BlockKey, RouterKeyDeriver};
+use crate::routing::work::Prompt;
+use crate::state::RouterKeyDeriver;
 
 /// A tokenizer loading or request tokenization failure.
 #[derive(Debug, Error)]
@@ -73,7 +74,7 @@ impl CompletionCanonicalizer {
         })
     }
 
-    /// Returns complete-block keys for supported completions and chats.
+    /// Returns the total prompt length and complete-block keys for supported completions and chats.
     ///
     /// Unsupported or malformed request shapes return `Ok(None)` so forwarding can use the cold
     /// fallback without changing upstream validation behavior.
@@ -81,11 +82,11 @@ impl CompletionCanonicalizer {
     /// # Errors
     ///
     /// Returns [`CanonicalizationError`] if the configured tokenizer rejects the prompt.
-    pub(crate) fn request_keys(
+    pub(crate) fn prompt(
         &self,
         body: &[u8],
         chat: bool,
-    ) -> Result<Option<Vec<BlockKey>>, CanonicalizationError> {
+    ) -> Result<Option<Prompt>, CanonicalizationError> {
         let tokens = if chat {
             if !self.chat_enabled {
                 return Ok(None);
@@ -95,7 +96,10 @@ impl CompletionCanonicalizer {
             tokenize_completion(&self.tokenizer, body)
         }
         .map_err(CanonicalizationError::Encode)?;
-        Ok(tokens.map(|tokens| self.keys.request_keys(&tokens, self.block_size)))
+        Ok(tokens.map(|tokens| Prompt {
+            tokens: tokens.len(),
+            keys: self.keys.request_keys(&tokens, self.block_size),
+        }))
     }
 }
 

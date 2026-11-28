@@ -1,26 +1,80 @@
-//! Atomic request-path counters exposed through the router metrics endpoint.
-//!
-//! [`RouterMetrics`] lets proxy handlers update counters without asynchronous locks. Its text
-//! renderer takes point-in-time relaxed snapshots suitable for operational Prometheus metrics.
+//! Bounded-cardinality gateway and event metrics in Prometheus text format.
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-/// Request forwarding and event recovery counters.
+const BUCKETS_US: [u64; 12] = [
+    10,
+    50,
+    100,
+    500,
+    1_000,
+    5_000,
+    10_000,
+    50_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    120_000_000,
+];
+
+/// Fixed histogram buckets keep hot-path updates allocation-free.
+#[derive(Debug, Default)]
+pub(crate) struct Histogram {
+    buckets: [AtomicU64; 12],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+}
+impl Histogram {
+    pub(crate) fn observe(&self, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(micros, Ordering::Relaxed);
+        for (bound, bucket) in BUCKETS_US.iter().zip(&self.buckets) {
+            if micros <= *bound {
+                bucket.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    fn render(&self, output: &mut String, name: &str) {
+        writeln!(output, "# TYPE {name} histogram").unwrap();
+        for (bound, bucket) in BUCKETS_US.iter().zip(&self.buckets) {
+            writeln!(
+                output,
+                "{name}_bucket{{le=\"{bound}\"}} {}",
+                bucket.load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        let count = self.count.load(Ordering::Relaxed);
+        writeln!(
+            output,
+            "{name}_bucket{{le=\"+Inf\"}} {count}\n{name}_count {count}\n{name}_sum {}",
+            self.sum_us.load(Ordering::Relaxed)
+        )
+        .unwrap();
+    }
+}
+
+/// Process-lifetime counters. Selected endpoints and outstanding work are rendered by the scheduler.
 #[derive(Debug, Default)]
 pub struct RouterMetrics {
-    /// Client requests accepted by the proxy handler.
-    requests: AtomicU64,
-    /// Upstream requests attempted across all client requests.
-    attempts: AtomicU64,
-    /// Additional attempts made after pre-commit failures.
-    retries: AtomicU64,
-    /// Client requests that exhausted all available attempts.
-    failures: AtomicU64,
-    /// Requests ordered by a non-empty confirmed prefix.
-    cache_affinity_routes: AtomicU64,
-    /// Requests ordered only by the round-robin fallback.
-    fallback_routes: AtomicU64,
+    pub(crate) requests: AtomicU64,
+    pub(crate) attempts: AtomicU64,
+    pub(crate) retries: AtomicU64,
+    pub(crate) failures: AtomicU64,
+    pub(crate) rejected: AtomicU64,
+    pub(crate) completed: AtomicU64,
+    pub(crate) cancelled: AtomicU64,
+    pub(crate) stream_errors: AtomicU64,
+    pub(crate) timeouts: AtomicU64,
+    pub(crate) upstream_5xx: AtomicU64,
+    pub(crate) cache_affinity_routes: AtomicU64,
+    pub(crate) fallback_routes: AtomicU64,
+    pub(crate) load_filtered_routes: AtomicU64,
+    pub(crate) unsupported_canonicalization: AtomicU64,
+    pub(crate) predicted_match_tokens: AtomicU64,
     pub(crate) event_batches: AtomicU64,
     pub(crate) event_bytes: AtomicU64,
     pub(crate) event_gaps: AtomicU64,
@@ -28,39 +82,12 @@ pub struct RouterMetrics {
     pub(crate) replay_requests: AtomicU64,
     pub(crate) replay_failures: AtomicU64,
     pub(crate) event_reconnects: AtomicU64,
+    pub(crate) tokenize: Histogram,
+    pub(crate) index_walk: Histogram,
+    pub(crate) first_byte: Histogram,
 }
 
 impl RouterMetrics {
-    /// Adds one accepted client request.
-    pub(crate) fn record_request(&self) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Adds one upstream attempt.
-    pub(crate) fn record_attempt(&self) {
-        self.attempts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Adds one retry after a failed upstream attempt.
-    pub(crate) fn record_retry(&self) {
-        self.retries.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Adds one request that failed on every attempted endpoint.
-    pub(crate) fn record_failure(&self) {
-        self.failures.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Adds one request whose candidate order used confirmed cache residency.
-    pub(crate) fn record_cache_affinity_route(&self) {
-        self.cache_affinity_routes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Adds one request whose candidate order used only round-robin.
-    pub(crate) fn record_fallback_route(&self) {
-        self.fallback_routes.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Renders a point-in-time snapshot; first-byte latency is not model TTFT.
     #[must_use]
     pub fn render(&self) -> String {
@@ -70,8 +97,20 @@ impl RouterMetrics {
             ("upstream_attempts", &self.attempts),
             ("retries", &self.retries),
             ("failures", &self.failures),
+            ("rejected", &self.rejected),
+            ("completed", &self.completed),
+            ("cancelled", &self.cancelled),
+            ("stream_errors", &self.stream_errors),
+            ("timeouts", &self.timeouts),
+            ("upstream_5xx", &self.upstream_5xx),
             ("cache_affinity_routes", &self.cache_affinity_routes),
             ("fallback_routes", &self.fallback_routes),
+            ("load_filtered_routes", &self.load_filtered_routes),
+            (
+                "unsupported_canonicalization",
+                &self.unsupported_canonicalization,
+            ),
+            ("predicted_match_tokens", &self.predicted_match_tokens),
             ("event_batches", &self.event_batches),
             ("event_bytes", &self.event_bytes),
             ("event_gaps", &self.event_gaps),
@@ -87,6 +126,12 @@ impl RouterMetrics {
             )
             .unwrap();
         }
+        self.tokenize
+            .render(&mut output, "pcr_tokenize_duration_us");
+        self.index_walk
+            .render(&mut output, "pcr_index_walk_duration_us");
+        self.first_byte
+            .render(&mut output, "pcr_first_byte_duration_us");
         output
     }
 }

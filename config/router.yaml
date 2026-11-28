@@ -1,6 +1,20 @@
 listen: 127.0.0.1:3000
 served_model: Qwen/Qwen2.5-0.5B-Instruct
 
+routing:
+  policy: load_aware
+  load_slack: 2
+
+limits:
+  max_body_bytes: 4194304
+  max_in_flight: 256
+  connect_timeout: 3s
+  request_body_timeout: 10s
+  first_response_timeout: 120s
+  stream_idle_timeout: 30s
+  request_timeout: 300s
+  shutdown_timeout: 10s
+
 health:
   interval: 1s
   timeout: 500ms
@@ -14,17 +28,15 @@ telemetry:
 
 retry:
   max_attempts: 2
+  statuses: [502, 503, 504]
 
 state:
   replay_timeout: 2s
   replay_max_events: 4096
   reconnect_delay: 250ms
-  metrics_interval: 1s
-  metrics_timeout: 500ms
-  reservation_ttl: 30s
 
 cache_namespace:
-  model_revision: Qwen/Qwen2.5-0.5B-Instruct
+  model_revision: 7ae557604adf67be50417f59c2c2f167def9a775
   tokenizer_revision: 7ae557604adf67be50417f59c2c2f167def9a775
   tokenizer_path: /path/to/qwen/tokenizer.json
   block_size: 16

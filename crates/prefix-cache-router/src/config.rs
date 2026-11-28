@@ -77,8 +77,12 @@ struct ConfigDocument {
     health: HealthDocument,
     #[serde(default)]
     telemetry: TelemetryConfig,
-    served_model: String,
     retry: RetryDocument,
+    #[serde(default)]
+    routing: RoutingConfig,
+    #[serde(default)]
+    limits: LimitsConfig,
+    served_model: String,
     state: StatePlaneDocument,
     cache_namespace: CacheNamespaceDocument,
     endpoints: Vec<EndpointDocument>,
@@ -98,6 +102,8 @@ struct HealthDocument {
 #[serde(deny_unknown_fields)]
 struct RetryDocument {
     max_attempts: usize,
+    #[serde(default = "default_retry_statuses")]
+    statuses: Vec<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,12 +114,6 @@ struct StatePlaneDocument {
     replay_max_events: usize,
     #[serde(deserialize_with = "deserialize_duration")]
     reconnect_delay: Duration,
-    #[serde(deserialize_with = "deserialize_duration")]
-    metrics_interval: Duration,
-    #[serde(deserialize_with = "deserialize_duration")]
-    metrics_timeout: Duration,
-    #[serde(deserialize_with = "deserialize_duration")]
-    reservation_ttl: Duration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,54 +135,6 @@ struct EndpointDocument {
     kv_events: String,
     kv_replay: String,
     kv_topic: String,
-}
-
-/// Validated health-check settings.
-#[derive(Clone, Copy, Debug)]
-pub struct HealthConfig {
-    /// Time between health cycles.
-    pub interval: Duration,
-    /// Per-request timeout.
-    pub timeout: Duration,
-    /// Consecutive failures needed to mark an endpoint unhealthy.
-    pub failure_threshold: u32,
-}
-
-/// Validated retry settings.
-#[derive(Clone, Copy, Debug)]
-pub struct RetryConfig {
-    /// Maximum distinct upstream attempts for one request.
-    pub max_attempts: usize,
-}
-
-/// Event recovery and background state settings.
-#[derive(Clone, Copy, Debug)]
-pub struct StatePlaneConfig {
-    /// Maximum time for one replay operation.
-    pub replay_timeout: Duration,
-    /// Maximum number of events accepted from one replay operation.
-    pub replay_max_events: usize,
-    /// Delay before an event worker reconnects.
-    pub reconnect_delay: Duration,
-    /// Time between endpoint metrics scrapes.
-    pub metrics_interval: Duration,
-    /// Maximum time for one endpoint metrics scrape.
-    pub metrics_timeout: Duration,
-    /// Maximum lifetime of a local work reservation.
-    pub reservation_ttl: Duration,
-}
-
-/// Stable model and tokenizer identity for router cache keys.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CacheNamespaceConfig {
-    /// Model revision shared by all endpoints.
-    pub model_revision: Box<str>,
-    /// Tokenizer revision shared by all endpoints.
-    pub tokenizer_revision: Box<str>,
-    /// Local `tokenizer.json` used for request canonicalization.
-    pub tokenizer_path: PathBuf,
-    /// Number of tokens in each engine cache block.
-    pub block_size: u32,
 }
 
 /// Bounds for independent worker Prometheus scrapes.
@@ -212,6 +164,124 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Cache-aware placement and an operational load-only fallback.
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingPolicy {
+    /// Choose the smallest router-local outstanding request count.
+    LeastOutstanding,
+    /// Filter by reconciled request counts before preferring the longest confirmed prefix.
+    #[default]
+    LoadAware,
+}
+
+/// Scheduling knobs; a zero load slack intentionally means only minimum-load replicas survive.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    /// Active policy.
+    pub policy: RoutingPolicy,
+    /// Maximum reconciled request count above the least-loaded candidate.
+    pub load_slack: usize,
+}
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            policy: RoutingPolicy::LoadAware,
+            load_slack: 2,
+        }
+    }
+}
+
+/// Bounds apply across retries and remain active through response streaming.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Maximum buffered request bytes.
+    pub max_body_bytes: usize,
+    /// Maximum accepted requests; excess requests receive 503 without an internal queue.
+    pub max_in_flight: usize,
+    /// TCP connect timeout.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub connect_timeout: Duration,
+    /// Request upload deadline.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub request_body_timeout: Duration,
+    /// Per-attempt deadline through the first nonempty upstream data frame.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub first_response_timeout: Duration,
+    /// Time without an upstream response frame.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub stream_idle_timeout: Duration,
+    /// Total request lifetime including upload, retries, and streaming.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub request_timeout: Duration,
+    /// Maximum graceful drain time.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub shutdown_timeout: Duration,
+}
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: 4 * 1024 * 1024,
+            max_in_flight: 256,
+            connect_timeout: Duration::from_secs(3),
+            request_body_timeout: Duration::from_secs(10),
+            first_response_timeout: Duration::from_mins(2),
+            stream_idle_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_mins(5),
+            shutdown_timeout: Duration::from_secs(10),
+        }
+    }
+}
+fn default_retry_statuses() -> Vec<u16> {
+    vec![502, 503, 504]
+}
+
+/// Validated health-check settings.
+#[derive(Clone, Copy, Debug)]
+pub struct HealthConfig {
+    /// Time between health cycles.
+    pub interval: Duration,
+    /// Per-request timeout.
+    pub timeout: Duration,
+    /// Consecutive failures needed to mark an endpoint unhealthy.
+    pub failure_threshold: u32,
+}
+
+/// Validated retry settings.
+#[derive(Clone, Debug)]
+pub struct RetryConfig {
+    /// Maximum distinct upstream attempts for one request.
+    pub max_attempts: usize,
+    /// Retryable upstream status codes, only before commitment.
+    pub statuses: Vec<u16>,
+}
+
+/// Event recovery and background state settings.
+#[derive(Clone, Copy, Debug)]
+pub struct StatePlaneConfig {
+    /// Maximum time for one replay operation.
+    pub replay_timeout: Duration,
+    /// Maximum number of events accepted from one replay operation.
+    pub replay_max_events: usize,
+    /// Delay before an event worker reconnects.
+    pub reconnect_delay: Duration,
+}
+
+/// Stable model and tokenizer identity for router cache keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CacheNamespaceConfig {
+    /// Model revision shared by all endpoints.
+    pub model_revision: Box<str>,
+    /// Tokenizer revision shared by all endpoints.
+    pub tokenizer_revision: Box<str>,
+    /// Local `tokenizer.json` used for request canonicalization.
+    pub tokenizer_path: PathBuf,
+    /// Number of tokens in each engine cache block.
+    pub block_size: u32,
+}
+
 /// Complete validated startup configuration.
 #[derive(Clone, Debug)]
 pub struct RouterConfig {
@@ -221,10 +291,14 @@ pub struct RouterConfig {
     pub health: HealthConfig,
     /// Engine metric collection settings.
     pub telemetry: TelemetryConfig,
-    /// Exact model name accepted by the homogeneous fleet.
-    pub served_model: String,
     /// Retry settings.
     pub retry: RetryConfig,
+    /// Scheduling policy and load guard.
+    pub routing: RoutingConfig,
+    /// Proxy resource and time bounds.
+    pub limits: LimitsConfig,
+    /// Exact model name accepted by the homogeneous fleet.
+    pub served_model: String,
     /// State-plane settings.
     pub state: StatePlaneConfig,
     /// Cache-key namespace identity.
@@ -271,27 +345,19 @@ fn validate(document: ConfigDocument) -> Result<RouterConfig, ConfigError> {
     if document.retry.max_attempts == 0 {
         return Err(ConfigError::ZeroValue("retry.max_attempts"));
     }
+    validate_state_plane(&document.state)?;
     if document.served_model.trim().is_empty() {
         return Err(ConfigError::EmptyValue("served_model"));
     }
-    for (name, duration) in [
-        ("telemetry.interval", document.telemetry.interval),
-        ("telemetry.timeout", document.telemetry.timeout),
-        ("telemetry.stale_after", document.telemetry.stale_after),
-    ] {
-        if duration.is_zero() {
-            return Err(ConfigError::ZeroValue(name));
-        }
-    }
-    if document.telemetry.max_body_bytes == 0 {
-        return Err(ConfigError::ZeroValue("telemetry.max_body_bytes"));
-    }
-    validate_state_plane(&document.state)?;
+    validate_limits(&document)?;
     let cache_namespace = validate_cache_namespace(document.cache_namespace)?;
 
     let mut identifiers = HashSet::with_capacity(document.endpoints.len());
     let mut endpoints = Vec::with_capacity(document.endpoints.len());
     for endpoint in document.endpoints {
+        if endpoint.id.trim().is_empty() {
+            return Err(ConfigError::EmptyValue("endpoints[].id"));
+        }
         if endpoint.kv_events.trim().is_empty() {
             return Err(ConfigError::EmptyValue("endpoints[].kv_events"));
         }
@@ -328,7 +394,6 @@ fn validate(document: ConfigDocument) -> Result<RouterConfig, ConfigError> {
     Ok(RouterConfig {
         listen: document.listen,
         telemetry: document.telemetry,
-        served_model: document.served_model,
         health: HealthConfig {
             interval: document.health.interval,
             timeout: document.health.timeout,
@@ -336,16 +401,17 @@ fn validate(document: ConfigDocument) -> Result<RouterConfig, ConfigError> {
         },
         retry: RetryConfig {
             max_attempts: document.retry.max_attempts,
+            statuses: document.retry.statuses,
         },
         state: StatePlaneConfig {
             replay_timeout: document.state.replay_timeout,
             replay_max_events: document.state.replay_max_events,
             reconnect_delay: document.state.reconnect_delay,
-            metrics_interval: document.state.metrics_interval,
-            metrics_timeout: document.state.metrics_timeout,
-            reservation_ttl: document.state.reservation_ttl,
         },
         cache_namespace,
+        routing: document.routing,
+        limits: document.limits,
+        served_model: document.served_model,
         endpoints,
     })
 }
@@ -381,9 +447,6 @@ fn validate_state_plane(config: &StatePlaneDocument) -> Result<(), ConfigError> 
     let durations = [
         ("state.replay_timeout", config.replay_timeout),
         ("state.reconnect_delay", config.reconnect_delay),
-        ("state.metrics_interval", config.metrics_interval),
-        ("state.metrics_timeout", config.metrics_timeout),
-        ("state.reservation_ttl", config.reservation_ttl),
     ];
     for (name, value) in durations {
         if value.is_zero() {
@@ -426,6 +489,56 @@ fn default_health_path() -> String {
     "/health".to_owned()
 }
 
+fn validate_limits(document: &ConfigDocument) -> Result<(), ConfigError> {
+    for (name, duration) in [
+        ("telemetry.interval", document.telemetry.interval),
+        ("telemetry.timeout", document.telemetry.timeout),
+        ("telemetry.stale_after", document.telemetry.stale_after),
+        ("limits.connect_timeout", document.limits.connect_timeout),
+        (
+            "limits.request_body_timeout",
+            document.limits.request_body_timeout,
+        ),
+        (
+            "limits.first_response_timeout",
+            document.limits.first_response_timeout,
+        ),
+        (
+            "limits.stream_idle_timeout",
+            document.limits.stream_idle_timeout,
+        ),
+        ("limits.request_timeout", document.limits.request_timeout),
+        ("limits.shutdown_timeout", document.limits.shutdown_timeout),
+    ] {
+        if duration.is_zero() {
+            return Err(ConfigError::ZeroValue(name));
+        }
+    }
+    for (name, value) in [
+        (
+            "telemetry.max_body_bytes",
+            document.telemetry.max_body_bytes,
+        ),
+        ("limits.max_body_bytes", document.limits.max_body_bytes),
+        ("limits.max_in_flight", document.limits.max_in_flight),
+    ] {
+        if value == 0 {
+            return Err(ConfigError::ZeroValue(name));
+        }
+    }
+    if document
+        .retry
+        .statuses
+        .iter()
+        .any(|s| !(500..=599).contains(s))
+    {
+        return Err(ConfigError::Yaml(serde::de::Error::custom(
+            "retry.statuses must be 5xx codes",
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,9 +556,6 @@ state:
   replay_timeout: 2s
   replay_max_events: 4096
   reconnect_delay: 250ms
-  metrics_interval: 1s
-  metrics_timeout: 500ms
-  reservation_ttl: 30s
 cache_namespace:
   model_revision: Qwen/Qwen2.5-0.5B-Instruct
   tokenizer_revision: main
