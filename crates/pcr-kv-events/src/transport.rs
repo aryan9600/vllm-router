@@ -2,21 +2,19 @@
 //!
 //! [`EventSubscriber`] receives the three-frame vLLM publication contract. [`ReplayClient`]
 //! requests retained frames after a sequence gap. [`EventServer`] implements both socket roles for
-//! mock replicas while keeping all raw multipart handling inside this module.
+//! corpus replay while keeping all raw multipart handling inside this module.
 //!
 //! The subscriber and replay client are production router APIs. The event server APIs are
-//! development and test support for mock replicas and corpus replay.
+//! development and test support for protocol validation and corpus replay.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use zeromq::{
     DealerSocket, PubSocket, RouterSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage,
@@ -190,22 +188,24 @@ pub struct EventServerConfig {
     pub topic: String,
     /// The maximum replay history.
     pub buffer_steps: usize,
-    /// The bounded publication queue size.
+    /// Bounded live-publication queue size; overflow drops live frames but retains replay.
     pub high_water_mark: usize,
 }
 
 /// Shared publication history, sequence, and fault-control state.
 struct EventServerState {
+    /// Serializes history insertion, sequence allocation, and epoch resets.
+    publication: Mutex<()>,
     /// Recent publications retained in sequence order.
     buffer: RwLock<VecDeque<PublishedEventFrame>>,
     /// Sequence assigned to the next publication.
     next_sequence: AtomicU64,
-    /// Number of queued publications to discard for fault tests.
+    /// Generation used to discard queued publications after a restart.
+    generation: AtomicU64,
+    /// Live publications lost to an explicit fault or a full queue.
+    dropped: AtomicU64,
+    /// Number of future live publications to discard after retaining their replay frames.
     drop_next: AtomicUsize,
-    /// Delay applied before each publication.
-    delay_millis: AtomicU64,
-    /// Whether the replay task responds to requests.
-    replay_available: AtomicBool,
 }
 
 /// A cloneable development and test interface to the event server.
@@ -215,9 +215,13 @@ struct EventServerState {
 #[derive(Clone)]
 pub struct EventServerHandle {
     /// Bounded input queue for payloads awaiting publication.
-    sender: mpsc::Sender<Vec<u8>>,
+    sender: mpsc::Sender<(u64, PublishedEventFrame)>,
     /// Shared publication history and fault controls.
     state: Arc<EventServerState>,
+    /// Topic used for both live publication and replay.
+    topic: Arc<[u8]>,
+    /// Maximum number of frames retained for replay.
+    buffer_steps: usize,
 }
 
 impl EventServerHandle {
@@ -230,38 +234,76 @@ impl EventServerHandle {
         self.publish_payload(encode_event_batch(batch)?).await
     }
 
-    /// Queues one raw `MessagePack` payload.
+    /// Retains a sequenced payload before attempting live publication.
+    ///
+    /// A full queue drops the live frame without blocking the engine. Replay still retains it,
+    /// subject to `buffer_steps`. This models publisher loss, not a native ZMQ socket HWM.
     ///
     /// # Errors
     ///
     /// Returns [`TransportError`] if the server stopped.
     pub async fn publish_payload(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-        self.sender
-            .send(payload)
-            .await
-            .map_err(|_| TransportError::ServerStopped)
+        let _publication = self.state.publication.lock().await;
+        if self.sender.is_closed() {
+            return Err(TransportError::ServerStopped);
+        }
+        let sequence = self.state.next_sequence.fetch_add(1, Ordering::AcqRel);
+        let frame = PublishedEventFrame {
+            topic: self.topic.as_ref().into(),
+            sequence,
+            payload: payload.into_boxed_slice(),
+        };
+        {
+            let mut buffer = self.state.buffer.write().await;
+            if self.buffer_steps > 0 {
+                if buffer.len() == self.buffer_steps {
+                    buffer.pop_front();
+                }
+                buffer.push_back(frame.clone());
+            }
+        }
+        if consume_drop(&self.state.drop_next) {
+            self.state.dropped.fetch_add(1, Ordering::AcqRel);
+            return Ok(());
+        }
+        let generation = self.state.generation.load(Ordering::Acquire);
+        match self.sender.try_send((generation, frame)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.state.dropped.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(TransportError::ServerStopped),
+        }
     }
 
-    /// Drops the next `count` publications before sequence assignment.
+    /// Drops the next `count` live publications while retaining them for replay.
     pub fn drop_next(&self, count: usize) {
         self.state.drop_next.store(count, Ordering::Release);
     }
 
-    /// Applies a publication delay. A zero duration disables it.
-    pub fn set_delay(&self, delay: Duration) {
-        let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-        self.state.delay_millis.store(millis, Ordering::Release);
+    /// Removes replay history without changing the live sequence or cache state.
+    pub async fn clear_replay_history(&self) {
+        let _publication = self.state.publication.lock().await;
+        self.state.buffer.write().await.clear();
     }
 
-    /// Enables or disables replay replies.
-    pub fn set_replay_available(&self, available: bool) {
-        self.state
-            .replay_available
-            .store(available, Ordering::Release);
+    /// Returns the next publication sequence for condition-based scenario synchronization.
+    #[must_use]
+    pub fn next_sequence(&self) -> u64 {
+        self.state.next_sequence.load(Ordering::Acquire)
+    }
+
+    /// Returns cumulative explicit and queue-overflow live drops.
+    #[must_use]
+    pub fn dropped_publications(&self) -> u64 {
+        self.state.dropped.load(Ordering::Acquire)
     }
 
     /// Starts a new publisher epoch at sequence zero and clears replay history.
     pub async fn restart_epoch(&self) {
+        let _publication = self.state.publication.lock().await;
+        self.state.generation.fetch_add(1, Ordering::AcqRel);
         self.state.next_sequence.store(0, Ordering::Release);
         self.state.buffer.write().await.clear();
     }
@@ -278,6 +320,9 @@ pub struct EventServer {
     cancellation: CancellationToken,
     /// Publisher and replay task handles.
     tasks: Mutex<Vec<JoinHandle<Result<(), TransportError>>>>,
+    /// Actual bound addresses, including OS-assigned ports when configured with port zero.
+    publish_endpoint: String,
+    replay_endpoint: String,
 }
 
 impl EventServer {
@@ -288,25 +333,24 @@ impl EventServer {
     /// Returns [`TransportError`] if either endpoint cannot be bound.
     pub async fn start(config: EventServerConfig) -> Result<Self, TransportError> {
         let mut publisher = PubSocket::new();
-        publisher.bind(&config.publish_endpoint).await?;
+        let publish_endpoint = publisher.bind(&config.publish_endpoint).await?.to_string();
         let mut replay = RouterSocket::new();
-        replay.bind(&config.replay_endpoint).await?;
+        let replay_endpoint = replay.bind(&config.replay_endpoint).await?.to_string();
 
         let capacity = config.high_water_mark.max(1);
         let (sender, receiver) = mpsc::channel(capacity);
         let state = Arc::new(EventServerState {
+            publication: Mutex::new(()),
             buffer: RwLock::new(VecDeque::with_capacity(config.buffer_steps)),
             next_sequence: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
             drop_next: AtomicUsize::new(0),
-            delay_millis: AtomicU64::new(0),
-            replay_available: AtomicBool::new(true),
         });
         let cancellation = CancellationToken::new();
         let publisher_task = tokio::spawn(run_publisher(
             publisher,
             receiver,
-            config.topic.into_bytes(),
-            config.buffer_steps,
             Arc::clone(&state),
             cancellation.child_token(),
         ));
@@ -317,10 +361,29 @@ impl EventServer {
         ));
 
         Ok(Self {
-            handle: EventServerHandle { sender, state },
+            handle: EventServerHandle {
+                sender,
+                state,
+                topic: config.topic.into_bytes().into(),
+                buffer_steps: config.buffer_steps,
+            },
             cancellation,
             tasks: Mutex::new(vec![publisher_task, replay_task]),
+            publish_endpoint,
+            replay_endpoint,
         })
+    }
+
+    /// Returns the bound publication address.
+    #[must_use]
+    pub fn publish_endpoint(&self) -> &str {
+        &self.publish_endpoint
+    }
+
+    /// Returns the bound replay address.
+    #[must_use]
+    pub fn replay_endpoint(&self) -> &str {
+        &self.replay_endpoint
     }
 
     /// Returns a cloneable publication and fault-control handle.
@@ -344,12 +407,10 @@ impl EventServer {
     }
 }
 
-/// Assigns sequences, publishes payloads, and maintains bounded replay history.
+/// Sends retained frames, skipping queued frames from earlier generations.
 async fn run_publisher(
     mut socket: PubSocket,
-    mut receiver: mpsc::Receiver<Vec<u8>>,
-    topic: Vec<u8>,
-    buffer_steps: usize,
+    mut receiver: mpsc::Receiver<(u64, PublishedEventFrame)>,
     state: Arc<EventServerState>,
     cancellation: CancellationToken,
 ) -> Result<(), TransportError> {
@@ -357,29 +418,15 @@ async fn run_publisher(
         tokio::select! {
             () = cancellation.cancelled() => return Ok(()),
             payload = receiver.recv() => {
-                let Some(payload) = payload else {
+                let Some((generation, frame)) = payload else {
                     return Ok(());
                 };
-                if consume_drop(&state.drop_next) {
-                    continue;
-                }
-                let delay = state.delay_millis.load(Ordering::Acquire);
-                if delay > 0 {
-                    sleep(Duration::from_millis(delay)).await;
-                }
-                let sequence = state.next_sequence.fetch_add(1, Ordering::AcqRel);
-                let frame = PublishedEventFrame {
-                    topic: topic.clone().into_boxed_slice(),
-                    sequence,
-                    payload: payload.into_boxed_slice(),
-                };
-                socket.send(publication_message(&frame)).await?;
-                let mut buffer = state.buffer.write().await;
-                if buffer_steps > 0 && buffer.len() == buffer_steps {
-                    buffer.pop_front();
-                }
-                if buffer_steps > 0 {
-                    buffer.push_back(frame);
+                let _publication = state.publication.lock().await;
+                if generation == state.generation.load(Ordering::Acquire) {
+                    tokio::select! {
+                        () = cancellation.cancelled() => return Ok(()),
+                        result = socket.send(publication_message(&frame)) => result?,
+                    }
                 }
             }
         }
@@ -397,9 +444,6 @@ async fn run_replay(
             () = cancellation.cancelled() => return Ok(()),
             request = socket.recv() => request?,
         };
-        if !state.replay_available.load(Ordering::Acquire) {
-            continue;
-        }
         let frames = request.into_vec();
         if frames.len() != 3 {
             continue;

@@ -1035,7 +1035,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
- "futures-util",
  "rmp-serde",
  "rmpv",
  "serde",
@@ -1045,7 +1044,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
- "tracing",
  "zeromq",
 ]
 
