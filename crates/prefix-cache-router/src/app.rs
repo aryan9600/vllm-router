@@ -23,6 +23,7 @@ use crate::endpoint::{EndpointRegistry, HealthChecker};
 use crate::metrics::RouterMetrics;
 use crate::proxy::{ProxyState, forward};
 use crate::state::{ConfirmedResidencyIndex, StatePlane};
+use crate::telemetry::{TelemetryCollector, TelemetryStore};
 
 /// Router startup or shutdown error.
 #[derive(Debug, Error)]
@@ -61,6 +62,7 @@ pub struct RouterServer {
     http_task: JoinHandle<Result<(), std::io::Error>>,
     /// Owned endpoint health task.
     health: HealthChecker,
+    telemetry: TelemetryCollector,
     /// Owned per-endpoint event workers.
     state_plane: StatePlane,
 }
@@ -78,6 +80,14 @@ impl RouterServer {
             .map_err(|error| RouterServerError::Tokenizer(error.to_string()))?;
         let residency = Arc::new(ConfirmedResidencyIndex::new(&config.cache_namespace));
         let registry = EndpointRegistry::new(config.endpoints, config.health);
+        let telemetry_store =
+            TelemetryStore::new(registry.endpoints().len(), config.telemetry.stale_after);
+        let telemetry = TelemetryCollector::start(
+            &registry,
+            &telemetry_store,
+            config.telemetry,
+            &config.served_model,
+        );
         let health = HealthChecker::start(Arc::clone(&registry));
         let metrics = Arc::new(RouterMetrics::default());
         let state_plane = StatePlane::start(&registry, config.state, &residency, &metrics);
@@ -100,6 +110,7 @@ impl RouterServer {
             cancellation,
             http_task,
             health,
+            telemetry,
             state_plane,
         })
     }
@@ -117,6 +128,7 @@ impl RouterServer {
     /// Returns [`RouterServerError`] if the HTTP task failed.
     pub async fn shutdown(self) -> Result<(), RouterServerError> {
         self.cancellation.cancel();
+        self.telemetry.shutdown().await;
         self.state_plane.shutdown().await;
         self.health.shutdown().await;
         self.http_task.await??;

@@ -75,6 +75,9 @@ pub enum ConfigError {
 struct ConfigDocument {
     listen: SocketAddr,
     health: HealthDocument,
+    #[serde(default)]
+    telemetry: TelemetryConfig,
+    served_model: String,
     retry: RetryDocument,
     state: StatePlaneDocument,
     cache_namespace: CacheNamespaceDocument,
@@ -182,6 +185,33 @@ pub struct CacheNamespaceConfig {
     pub block_size: u32,
 }
 
+/// Bounds for independent worker Prometheus scrapes.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// Time between scrapes per worker.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub interval: Duration,
+    /// Total deadline including response body collection.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub timeout: Duration,
+    /// Maximum age of a usable observation, measured from scrape start.
+    #[serde(deserialize_with = "deserialize_duration")]
+    pub stale_after: Duration,
+    /// Maximum decoded HTTP body bytes per scrape.
+    pub max_body_bytes: usize,
+}
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_millis(500),
+            stale_after: Duration::from_secs(3),
+            max_body_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
 /// Complete validated startup configuration.
 #[derive(Clone, Debug)]
 pub struct RouterConfig {
@@ -189,6 +219,10 @@ pub struct RouterConfig {
     pub listen: SocketAddr,
     /// Health-check settings.
     pub health: HealthConfig,
+    /// Engine metric collection settings.
+    pub telemetry: TelemetryConfig,
+    /// Exact model name accepted by the homogeneous fleet.
+    pub served_model: String,
     /// Retry settings.
     pub retry: RetryConfig,
     /// State-plane settings.
@@ -237,6 +271,21 @@ fn validate(document: ConfigDocument) -> Result<RouterConfig, ConfigError> {
     if document.retry.max_attempts == 0 {
         return Err(ConfigError::ZeroValue("retry.max_attempts"));
     }
+    if document.served_model.trim().is_empty() {
+        return Err(ConfigError::EmptyValue("served_model"));
+    }
+    for (name, duration) in [
+        ("telemetry.interval", document.telemetry.interval),
+        ("telemetry.timeout", document.telemetry.timeout),
+        ("telemetry.stale_after", document.telemetry.stale_after),
+    ] {
+        if duration.is_zero() {
+            return Err(ConfigError::ZeroValue(name));
+        }
+    }
+    if document.telemetry.max_body_bytes == 0 {
+        return Err(ConfigError::ZeroValue("telemetry.max_body_bytes"));
+    }
     validate_state_plane(&document.state)?;
     let cache_namespace = validate_cache_namespace(document.cache_namespace)?;
 
@@ -278,6 +327,8 @@ fn validate(document: ConfigDocument) -> Result<RouterConfig, ConfigError> {
 
     Ok(RouterConfig {
         listen: document.listen,
+        telemetry: document.telemetry,
+        served_model: document.served_model,
         health: HealthConfig {
             interval: document.health.interval,
             timeout: document.health.timeout,
@@ -381,6 +432,7 @@ mod tests {
 
     const CONFIG: &str = r"
 listen: 127.0.0.1:3000
+served_model: Qwen/Qwen2.5-0.5B-Instruct
 health:
   interval: 1s
   timeout: 500ms
@@ -421,5 +473,27 @@ endpoints:
         );
         assert_eq!(config.cache_namespace.block_size, 16);
         assert_eq!(config.endpoints[0].id().as_str(), "qwen-0");
+    }
+
+    #[test]
+    fn telemetry_defaults_overrides_and_invalid_bounds() {
+        let defaults = RouterConfig::parse(CONFIG).unwrap().telemetry;
+        assert_eq!(defaults.stale_after, Duration::from_secs(3));
+        let explicit = format!(
+            "{CONFIG}\ntelemetry:\n  interval: 2s\n  timeout: 250ms\n  stale_after: 5s\n  max_body_bytes: 1024\n"
+        );
+        let configured = RouterConfig::parse(&explicit).unwrap().telemetry;
+        assert_eq!(configured.interval, Duration::from_secs(2));
+        assert_eq!(configured.timeout, Duration::from_millis(250));
+        assert_eq!(configured.max_body_bytes, 1024);
+        for field in ["interval", "timeout", "stale_after"] {
+            assert!(
+                RouterConfig::parse(&format!("{CONFIG}\ntelemetry:\n  {field}: 0s\n")).is_err()
+            );
+        }
+        assert!(
+            RouterConfig::parse(&format!("{CONFIG}\ntelemetry:\n  max_body_bytes: 0\n")).is_err()
+        );
+        assert!(RouterConfig::parse(&format!("{CONFIG}\ntelemetry:\n  unknown: 1\n")).is_err());
     }
 }

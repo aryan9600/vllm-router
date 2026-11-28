@@ -1,9 +1,16 @@
 listen: 127.0.0.1:3000
+served_model: Qwen/Qwen2.5-0.5B-Instruct
 
 health:
   interval: 1s
   timeout: 500ms
   failure_threshold: 2
+
+telemetry:
+  interval: 1s
+  timeout: 500ms
+  stale_after: 3s
+  max_body_bytes: 4194304
 
 retry:
   max_attempts: 2
