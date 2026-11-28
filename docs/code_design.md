@@ -1,382 +1,183 @@
-# High-level code design
+# AtlasKV architecture
 
-## 1. Scope
+## Scope and boundary
 
-The project uses one Rust workspace with three crates:
+One Rust process contains the HTTP gateway, placement/admission logic, worker registry, and
+background collectors. Two real vLLM workers serve one pinned model. A distributed worker fleet
+does not require a distributed scheduler control plane for this MVP. The gateway must own normal
+inference traffic for its local reservations to describe outstanding work.
 
-1. `pcr-kv-events` owns the vLLM event contract, MessagePack codec, ZMQ transport, and event
-   corpus tools.
-2. `pcr-mock` provides a controllable vLLM-like cache engine and serving surface.
-3. `prefix-cache-router` provides endpoint management, proxying, routing policy, and cache
-   state.
+vLLM owns continuous batching, prefill/decode execution, physical KV-cache allocation and eviction,
+and actual prefix reuse. AtlasKV owns replica placement, gateway admission, request lifecycle,
+and a best-effort view of cache residency. It cannot promise per-token engine scheduling or force
+cache retention through the current event interface.
 
-The crates have this dependency direction:
-
-```text
-                         ┌───────────────────┐
-                         │   pcr-kv-events   │
-                         │ wire types, codec │
-                         │ ZMQ, corpus files │
-                         └─────────┬─────────┘
-                                   │
-                   ┌───────────────┴────────────────┐
-                   │                                │
-          ┌────────▼────────┐             ┌─────────▼──────────┐
-          │    pcr-mock     │             │ prefix-cache-router│
-          │ fake vLLM       │             │ proxy and routing  │
-          └─────────────────┘             └────────────────────┘
+```mermaid
+flowchart TD
+    Client[Inference clients] --> Gateway[HTTP gateway: bounds, deadlines, streaming]
+    Gateway --> Facts[Request facts: model, tokens, reusable prefix]
+    Facts --> Scheduler[Placement and atomic reservation]
+    Scheduler --> Workers[Two real vLLM workers]
+    Workers --> Events[KV event consumer and bounded replay]
+    Events --> Index[Confirmed residency index]
+    Index --> Scheduler
+    Workers --> Health[HTTP health checks]
+    Health --> Scheduler
+    Workers --> Telemetry[Bounded engine telemetry collector]
+    Telemetry --> Scheduler
+    Telemetry -. planned .-> Cost[TTFT estimate and SLO admission]
+    Cost -. planned .-> Scheduler
+    Gateway --> Observability[Status, metrics, route diagnostics]
+    Scheduler --> Observability
 ```
 
-Neither `pcr-kv-events` nor `pcr-mock` depends on the router. This keeps transport and engine
-mechanics below the routing layer.
-
-## 2. Repository layout
-
-```text
-vllm-router/
-├── Cargo.toml
-├── rust-toolchain.toml
-├── config/
-│   └── example.yaml
-├── crates/
-│   ├── pcr-kv-events/
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── wire.rs
-│   │       ├── event.rs
-│   │       ├── codec.rs
-│   │       ├── corpus.rs
-│   │       ├── transport/
-│   │       │   ├── publisher.rs
-│   │       │   ├── subscriber.rs
-│   │       │   └── replay.rs
-│   │       └── bin/pcr-event-tool.rs
-│   ├── pcr-mock/
-│   │   └── src/
-│   │       ├── engine.rs
-│   │       ├── tokenizer.rs
-│   │       ├── cache/
-│   │       ├── serving/
-│   │       ├── faults.rs
-│   │       └── cluster.rs
-│   └── prefix-cache-router/
-│       └── src/
-│           ├── config.rs
-│           ├── endpoint/
-│           ├── proxy/
-│           ├── routing/
-│           ├── state/
-│           ├── metrics.rs
-│           └── shutdown.rs
-├── fixtures/
-│   ├── kv-events/
-│   └── openai/
-├── tests/integration/
-└── docs/
-```
-
-Folders are added when their milestone starts. The workspace crate boundaries are stable from
-M0 onward.
-
-## 3. Event contract crate
-
-`pcr-kv-events` separates version-sensitive wire data from validated domain events.
-
-### 3.1 Wire types
-
-Wire types match the MessagePack data from vLLM. They accept:
-
-- Integer and byte-string engine hashes.
-- Missing optional fields.
-- Additional event fields from newer vLLM versions.
-- Additional trailing fields in the array-form event batch.
-- Multiple hashes and concatenated token blocks in one `BlockStored` event.
-
-The batch wire shape is:
-
-```text
-[timestamp, events, data_parallel_rank]
-```
-
-The PUB transport wire shape is:
-
-```text
-[topic, sequence, message_pack_payload]
-```
-
-### 3.2 Validated domain events
-
-The decoder converts each stored event into block-sized domain values:
-
-```rust
-struct StoredBlockBatch {
-    parent_hash: Option<EngineBlockHash>,
-    blocks: Vec<StoredBlock>,
-    block_size: u32,
-    group_id: GroupId,
-    medium: CacheMedium,
-}
-
-struct StoredBlock {
-    engine_hash: EngineBlockHash,
-    token_ids: Vec<TokenId>,
-    extra_key: Option<ExtraKey>,
-}
-```
-
-The conversion rejects zero block sizes, mismatched token counts, and mismatched extra-key
-counts. The rest of the project receives only validated events.
-
-### 3.3 Transport boundary
-
-Raw ZMQ sockets stay in the transport module. Native ZMQ sockets use dedicated threads because
-they are blocking and thread-bound. Tokio tasks communicate with those threads through bounded
-channels.
-
-The higher layers use asynchronous domain APIs. They do not use raw socket streams.
-
-### 3.4 Event tool
-
-The event tool provides these operations:
-
-```text
-pcr-event-tool capture
-pcr-event-tool inspect
-pcr-event-tool replay
-```
-
-Capture preserves each raw topic, sequence frame, and MessagePack payload. Inspect uses the
-same Rust decoder as the router. Replay sends the captured frames for offline tests.
-
-## 4. M0 event corpus
-
-The Metal corpus records:
-
-- Initial block storage.
-- Incremental block storage with a parent engine hash.
-- Block removal during eviction.
-- Full cache clearing.
-- Monotonic sequence numbers.
-- Replay and its `-1` end marker.
-
-Its manifest records the exact vLLM, vLLM Metal, MLX, Python, model, tokenizer, and engine
-configuration. Wheel digests and source revisions replace a container digest on macOS.
-
-## 5. Mock replica
-
-`pcr-mock` owns cache semantics, synthetic serving, and fault control.
-
-### 5.1 Engine ownership
-
-One engine task owns all cache state. HTTP handlers send high-level commands to that task. They
-do not manipulate blocks or free-queue links.
-
-This model gives deterministic event order and avoids many cache-state locks.
-
-### 5.2 Cache layer
-
-The cache layer contains:
-
-- A fixed block pool.
-- Per-block reference counts.
-- An intrusive free queue.
-- Reverse-order insertion during free.
-- LRU eviction during allocation.
-- A hash-to-physical-block directory.
-
-It publishes causally correct `BlockStored`, `BlockRemoved`, and `AllBlocksCleared` events.
-
-### 5.3 Serving layer
-
-The mock exposes:
-
-```text
-POST /v1/chat/completions
-POST /v1/completions
-GET  /health
-GET  /metrics
-```
-
-It supports streaming and non-streaming responses. Synthetic prefill latency depends on
-uncached prompt tokens. Synthetic decode latency depends on generated tokens.
-
-### 5.4 Fault controls
-
-Test helpers can:
-
-- Drop or delay event batches.
-- Exceed the event high-water mark.
-- Fail replay.
-- Restart an endpoint and reset its sequence.
-- Clear the cache.
-- Stall metrics.
-- Fail before or after a response body frame.
-
-`MockCluster` runs at least eight replicas in one process.
-
-## 6. Router data path
-
-The M1 request flow is:
-
-```text
-client request
-      │
-      ▼
-retain exact request body bytes
-      │
-      ▼
-read healthy endpoint snapshot
-      │
-      ▼
-round-robin cold-path fallback
-      │
-      ▼
-remove hop-by-hop headers
-      │
-      ▼
-send to upstream
-      │
-      ▼
-wait for first response body frame
-      │
-      ├── failure ──▶ retry a different endpoint
-      │
-      └── success ──▶ forward first frame and remaining stream
-```
-
-The proxy reads the request body once into an immutable byte buffer. Each retry uses the same
-bytes. The proxy does not parse and serialize the OpenAI JSON body.
-
-After the first response body frame is committed, the proxy never retries. A later body error
-is returned to the client without a synthetic SSE event.
-
-## 7. Endpoint registry and routing
-
-Each endpoint has a stable configured ID and changing runtime state:
-
-```rust
-struct Endpoint {
-    id: EndpointId,
-    base_url: Uri,
-    event_address: String,
-    replay_address: String,
-}
-
-struct EndpointState {
-    epoch: Epoch,
-    health: HealthState,
-    last_health_check: Instant,
-}
-```
-
-The registry publishes immutable snapshots. The request path does not wait for a health task to
-release a state lock.
-
-The cache-aware selector uses the residency index when it has a reusable prefix. When no prefix
-residency is known, it uses round-robin across the healthy endpoint snapshot. This fallback is an
-internal part of the router, not a configurable routing strategy.
-
-## 8. Engine block index
-
-The live vLLM test showed that an extension event contains only new token blocks and an opaque
-parent engine hash. The router therefore keeps an engine-block index:
-
-```rust
-struct EngineBlockRecord {
-    router_key: BlockKey,
-    resident_copies: u32,
-}
-
-type EngineBlockIndex = HashMap<
-    (EndpointId, Epoch, GroupId, EngineBlockHash),
-    EngineBlockRecord,
->;
-```
-
-Engine hashes connect incremental store events and removal events to router keys. Incoming
-request lookup never uses engine hashes.
-
-If a parent engine hash is unknown, the ingestor requests replay. If replay cannot recover the
-parent, the ingestor skips the unanchored event. This produces a safe false negative.
-
-## 9. Router keys and residency
-
-The router derives chained keys from complete token blocks:
-
-```text
-K0 = H(namespace, block 0)
-Ki = H(namespace, Ki-1, block i)
-```
-
-The forward residency index maps each router key to confirmed and speculative endpoint masks.
-The request path walks keys from block zero and stops for an endpoint at its first miss.
-
-The reverse index maps endpoints to router keys. It supports fast cleanup after cache clearing,
-endpoint invalidation, or an epoch change.
-
-These state modules become active in M2 and M3. Their boundaries are defined during M0 and M1
-to prevent a later data-path rewrite.
-
-## 10. YAML configuration
-
-The initial configuration shape is:
-
-```yaml
-listen: 127.0.0.1:3000
-
-health:
-  interval: 1s
-  timeout: 500ms
-  failure_threshold: 2
-
-retry:
-  max_attempts: 2
-
-state:
-  replay_timeout: 2s
-  replay_max_events: 4096
-  reconnect_delay: 250ms
-  metrics_interval: 1s
-  metrics_timeout: 500ms
-  reservation_ttl: 30s
-
-cache_namespace:
-  model_revision: Qwen/Qwen2.5-0.5B-Instruct
-  tokenizer_revision: main
-  tokenizer_path: /models/qwen/tokenizer.json
-  block_size: 16
-
-endpoints:
-  - id: qwen-0
-    base_url: http://127.0.0.1:8001
-    health_path: /health
-    kv_events: tcp://127.0.0.1:5557
-    kv_replay: tcp://127.0.0.1:5558
-    kv_topic: qwen
-```
-
-The router loads configuration once at startup. Dynamic reload is not supported.
-
-## 11. Test layers
-
-Unit tests cover codecs, event validation, cache invariants, header filtering, selection, and
-configuration validation.
-
-Component tests cover ZMQ publish, subscribe, replay, event loss, SSE forwarding, and upstream
-failure phases.
-
-Integration tests cover eight mock replicas, response-body identity, health changes, retry,
-graceful shutdown, and the real Metal corpus through the Rust decoder.
-
-## 12. Implementation order
-
-1. Create the Rust workspace and shared types.
-2. Implement the vLLM MessagePack decoder.
-3. Capture and commit the Metal event corpus.
-4. Implement ZMQ replay and corpus tools.
-5. Implement the mock cache engine.
-6. Implement the mock HTTP and fault surfaces.
-7. Implement YAML configuration and endpoint health.
-8. Implement the transparent Hyper proxy.
-9. Implement the round-robin cold-path fallback and retry.
-10. Add metrics, logging, shutdown, and integration tests.
+Solid paths exist today. Cost estimation and SLO decisions are planned. They should
+be modules in the existing gateway crate first, not new services or crates without working code.
+
+## Code map
+
+| Location | Responsibility |
+| --- | --- |
+| `crates/prefix-cache-router/src/main.rs`, `app.rs` | Configuration, server assembly, routes, background task lifecycle, shutdown |
+| `config.rs` | Strict YAML parsing, limits, endpoints, retry settings, model/cache namespace |
+| `canonicalize.rs`, `bin/pcr-tokenize.rs` | Shared completion tokenization, unsupported-shape fallback, chained request keys; parity CLI |
+| `proxy/mod.rs` | Admission permit, bounded upload, validation, upstream attempts, response commitment |
+| `proxy/body.rs` | Transparent response body, deadlines, request/reservation lifetime through EOF/error/drop |
+| `routing/mod.rs` | Eligible candidates, load guard, confirmed-prefix scoring, atomic local reservation |
+| `endpoint/mod.rs`, `endpoint/health.rs` | Worker registry, immutable snapshots, health probes, event state and epochs |
+| `state/key.rs`, `state/residency.rs` | Namespaced chained block keys, engine-hash mappings, per-worker copies, prefix lookup |
+| `state/events.rs`, `state/sequence.rs` | Event sessions, sequence validation, bounded gap replay, restart/failure invalidation |
+| `telemetry.rs`, `telemetry/parse.rs` | Independent bounded scrapes, exact V1 metric parsing, per-worker observations and freshness |
+| `metrics.rs` | Gateway request, routing, event, and timing metrics |
+| `crates/pcr-kv-events/src/wire.rs`, `codec.rs`, `event.rs` | Version-sensitive MessagePack shapes, validation, typed events |
+| `pcr-kv-events/src/transport.rs` | ZMQ subscription/replay; bounded publisher for corpus/protocol tools |
+| `pcr-kv-events/src/corpus.rs`, `bin/pcr-event-tool.rs` | Capture, inspect, and replay recorded real event frames |
+| `tools/` | Real-engine integration check, streaming client, actual-event drop relay |
+| `corpus/`, Rust tests | Recorded engine compatibility data and state/lifecycle regression tests |
+| `scripts/`, `config/` | Real Metal/CUDA worker launchers and gateway configuration |
+
+## Current request path
+
+1. Acquire a bounded admission permit, or return 503 immediately. This is a hard resource cap,
+   not an SLO feasibility decision. Bound upload bytes/time and validate the requested model.
+2. Retain original request bytes for forwarding/retry. Inspect JSON separately. Supported string
+   completion prompts are tokenized on a blocking worker that retains the admission permit even
+   if the HTTP handler is cancelled. Unsupported affinity shapes still proxy normally.
+3. Select healthy, compatible workers excluding those already attempted. Under one scheduling
+   mutex, apply the load guard, score contiguous prefixes, and choose among ties by reconciled
+   request count and known reserved prefill. The load-only troubleshooting policy uses local counts.
+4. Reserve one attempt, its estimated uncached prompt tokens, and its explicit output budget.
+   Each retry releases its old reservation. The response body owns the successful attempt's
+   reservation and permit until EOF, error or drop.
+5. Forward bytes without rewriting SSE. Apply connect, first-response, stream-idle and total
+   deadlines. Retry configured failures only before response commitment, with a bounded attempt
+   budget. There are no retries or synthesized SSE messages after commitment.
+
+Pre-commit does not imply that the engine accepted no work: a retry can duplicate computation.
+The final attempt forwards a retryable HTTP response if no further attempt is available. A stream
+body drop releases router ownership and abandons the upstream body; this alone does not establish
+that the engine promptly aborted generation. Deadlines in the body adapter advance when polled;
+transport backpressure can delay polling. Bounded admission and shutdown remain essential.
+
+## Cache state and consistency
+
+The gateway derives chained BLAKE3 keys from token IDs and a model/tokenizer/block-size namespace.
+It does not try to reproduce the engine's opaque block hash. Engine hashes connect incremental
+stores and removals to router keys. Forward/reverse maps, epochs, and copy counts are maintained
+under an index mutex. Prefix matching stops at the first missing block per worker.
+
+Only local GPU full-attention group-zero stores without adapters are indexed. Block-size mismatch
+excludes a worker. Namespace revisions are deployment pins, not independently discovered engine
+identity. Live parity checks verify model names, optional exact engine versions, token IDs, real
+stored-event/request agreement, and actual engine cache reuse.
+
+During detected sequence-gap recovery, the worker contributes zero affinity. Replay must be
+contiguous and bounded. Failed sessions clear residency. HTTP health failure invalidates the
+worker epoch; stale tasks cannot republish old state. Duplicate sequence-zero payloads and a
+changed sequence-zero payload are distinguished to detect observable publisher restarts.
+
+Limits remain: there is no full-cache snapshot. Bootstrap from retained history can miss parents;
+unknown parents are skipped, causing false negatives. A restart whose zero event and HTTP outage
+are both missed can remain ambiguous. A lost final publication is not detected until another
+sequence arrives. Event age is diagnostic, not a freshness guarantee; healthy idle caches need
+not emit events. Do not equate HTTP health, event synchronization, and telemetry freshness.
+
+## Implemented engine telemetry
+
+Each worker has one independent scrape task and one retained observation. A single worker's slow
+HTTP server cannot block another worker's scrape. The total timeout covers connection, headers,
+and body; body bytes are bounded before parsing. Shutdown cancels in-progress scrapes. These
+collectors publish request counts to load-aware routing independently of health and event epochs.
+
+The current contract is vLLM V1's Prometheus text exposition, validated against the installed
+0.34.0 engine: `vllm:num_requests_running`, `vllm:num_requests_waiting`,
+`vllm:kv_cache_usage_perc`, and `vllm:num_preemptions_total`, selected by exact `model_name`.
+Each worker endpoint must expose one engine label across these series; multiple engine IDs and
+duplicate series are rejected rather than summed. This keeps the MVP's one-engine-per-worker
+boundary explicit. Missing fields remain null, not zero. NaN, infinity, negative/fractional counts,
+and cache fractions outside [0, 1] are rejected. KV utilization is a fraction, not a percentage
+number; preemptions are the engine's cumulative counter and may reset after an engine restart.
+
+Observation age uses a monotonic clock starting before the HTTP scrape, conservatively including
+scrape time. Status also records wall-clock observation time. `unknown` means no observation;
+`partial` means a successful parse with missing fields; `stale` means the configured age limit
+was reached; `error` means the latest scrape failed. Only complete, recent observations following
+a successful scrape are `fresh` and usable. Failures retain old values for diagnosis without
+refreshing their timestamp. A partial scrape replaces all fields, so absent metrics cannot inherit
+older values. The gateway exports current engine gauges only for usable observations, alongside
+scrape counts, failure counts, age and usability.
+
+Freshness describes the scrape, not an engine-internal measurement timestamp. vLLM can update its
+metrics less frequently than AtlasKV polls them.
+
+## Work reservations and reconciliation
+
+For the load guard, use the larger of local outstanding attempts and fresh engine running plus
+waiting requests per worker. Summing would double-count requests already visible to both. This is
+an aggregate approximation: stale engine activity can temporarily inflate pressure, and independent
+traffic plus recently dispatched local work can be undercounted. The local count updates immediately
+under the scheduling lock. Each retry reads new telemetry. KV usage and preemptions remain diagnostic.
+
+Reserve prompt length minus the chosen worker's confirmed matched tokens, plus a separate explicit
+output budget. Charge the full prompt in load-only mode. Track unknown dimensions independently.
+Prefill breaks ties when all tied workers have known local prefill and no excess engine count.
+Output caps stay separate because a requested maximum may be much larger than actual generation.
+A reservation is fixed at dispatch and released with the attempt. It measures neither remaining
+decode tokens nor elapsed GPU time. See the [worked example](vllm-integration.md).
+
+## Next scheduler design
+
+1. **Request objectives:** carry an optional TTFT objective alongside the request arrival time.
+2. **Cost and admission:** estimate queue delay plus uncached prefill and first-decode delay. Use
+   a small model calibrated on real serving observations, with explicit uncertainty and missing-
+   data behavior. Raw queue counts cannot be treated as milliseconds. Choose an eligible worker,
+   evaluate the remaining TTFT budget, and reserve under the same lock. Reject infeasible work
+   with an explicit reason. Start with immediate admit/reject; no gateway queue or tenant fairness
+   is necessary for the MVP. Worker load still constrains cache preference.
+3. **Stream observation:** parse SSE incrementally on a bounded side path while forwarding the
+   original bytes, observe generated-token timing, and feed completion observations back to the
+   estimator. Gateway first byte is not model TTFT. Chunk gaps are not necessarily token ITL;
+   use engine token timing where client chunks contain multiple tokens. Do not promise ITL control
+   from a replica-level scheduler alone.
+4. **Operations:** add per-worker draining, verify engine cancellation, and expose decision reasons,
+   predicted/observed TTFT, freshness, and rejection metrics. Provide a small dashboard and basic
+   Kubernetes manifests using the same process topology.
+
+With stale telemetry, use an explicit conservative fallback and hard caps; do not report a confident
+SLO prediction. Recheck worker eligibility when making the decision. Use bounded retention for
+observations. Expose the estimator's limits rather than treating a configured deadline as an SLO
+guarantee. These are implementation requirements, not a comparative experiment campaign.
+
+## Observability and demonstration
+
+Today `/status` exposes artifact/config identity, worker health/event epochs, residency, and local
+load. Response headers expose endpoint, route reason, matched tokens and attempts. Prometheus
+tracks requests, failures, cancellation, load filtering, replay/gaps, tokenization/index walk and
+first-byte timing. No prompt text is logged by the gateway. The real streaming tool measures
+client-observed TTFT and requires a generated event plus `[DONE]` for success.
+
+The finished demonstration should make a request's path visible: warm prefix placement, congestion
+changing placement, an infeasible TTFT objective being rejected, disconnect releasing real engine
+work, event loss removing affinity until recovery, and draining stopping new assignments. Correct
+behavior and clear architectural explanations are the deliverables; beating another scheduler is
+not a completion criterion.
