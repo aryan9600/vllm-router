@@ -1050,24 +1050,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pcr-mock"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "clap",
- "futures-util",
- "pcr-kv-events",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.20",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -3,7 +3,7 @@
 //! [`decode_event_batch`] and [`encode_event_batch`] translate between `MessagePack` payloads and
 //! validated cache-event types. [`EventSubscriber`] receives live publications, while
 //! [`ReplayClient`] restores missed publications. [`EventServer`] provides the same interfaces for
-//! the mock engine and corpus replay tool.
+//! protocol validation and the corpus replay tool.
 //!
 //! The decoder, subscriber, replay client, and domain event types are production APIs. The encoder,
 //! corpus, and event server APIs are development and test support only.

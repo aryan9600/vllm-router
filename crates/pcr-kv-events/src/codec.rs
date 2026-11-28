@@ -1,7 +1,7 @@
 //! `MessagePack` conversion and cache-event validation.
 //!
 //! [`decode_event_batch`] rejects malformed wire data before it reaches router state. The encoder
-//! performs the reverse conversion for the mock event publisher and corpus replay tools.
+//! performs the reverse conversion for protocol validation and corpus replay tools.
 
 use thiserror::Error;
 

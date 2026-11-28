@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "crates/pcr-kv-events",
-    "crates/pcr-mock",
     "crates/prefix-cache-router",
 ]
 resolver = "3"

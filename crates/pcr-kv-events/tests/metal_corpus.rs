@@ -115,7 +115,7 @@ fn records_the_replay_end_marker() {
 }
 
 #[test]
-fn round_trips_captured_events_through_the_mock_encoder() {
+fn round_trips_captured_events_through_the_domain_encoder() {
     for index in 0..FRAMES.len() {
         let original = decode_frame(index);
         let encoded = encode_event_batch(&original).expect("validated batch must encode");
