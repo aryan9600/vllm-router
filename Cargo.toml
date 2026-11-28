@@ -34,7 +34,6 @@ thiserror = "2.0.12"
 tokio = { version = "1.47.1", features = ["full"] }
 tokio-util = "0.7.16"
 tokenizers = "0.22.2"
-tower = { version = "0.5.2", features = ["util"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 zeromq = "0.4.1"

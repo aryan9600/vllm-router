@@ -16,6 +16,7 @@ mod routing;
 mod state;
 
 pub use app::{RouterServer, RouterServerError};
+pub use canonicalize::{supports_qwen_chat, tokenize_completion, tokenize_qwen_chat};
 pub use config::{
     CacheNamespaceConfig, ConfigError, HealthConfig, RetryConfig, RouterConfig, StatePlaneConfig,
 };

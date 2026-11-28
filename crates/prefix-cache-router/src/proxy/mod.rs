@@ -94,16 +94,13 @@ pub(crate) async fn forward(
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str)
         .to_owned();
-    let block_keys = if parts.uri.path() == "/v1/completions" {
-        match state.canonicalizer.completion_keys(&body) {
-            Ok(keys) => keys,
-            Err(error) => {
-                warn!(%error, "completion canonicalization failed; using cold fallback");
-                None
-            }
+    let chat = parts.uri.path() == "/v1/chat/completions";
+    let block_keys = match state.canonicalizer.request_keys(&body, chat) {
+        Ok(keys) => keys,
+        Err(error) => {
+            warn!(%error, "request canonicalization failed; using cold fallback");
+            None
         }
-    } else {
-        None
     };
     let snapshot = state.registry.snapshot();
     let order = state.selector.candidates(&snapshot, block_keys.as_deref());

@@ -1,5 +1,6 @@
 [package]
 name = "prefix-cache-router"
+default-run = "prefix-cache-router"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -11,7 +12,6 @@ axum.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 clap.workspace = true
-futures-util.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
@@ -21,14 +21,18 @@ pcr-kv-events = { path = "../pcr-kv-events" }
 rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tokenizers.workspace = true
-tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
