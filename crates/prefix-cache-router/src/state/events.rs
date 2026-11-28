@@ -4,7 +4,9 @@
 //! publications, uses replay to establish sequence continuity, and sends validated batches to an
 //! [`EventConsumer`]. Connection failures end the session and start a delayed reconnect.
 
+use crate::metrics::RouterMetrics;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use pcr_kv_events::{
@@ -66,6 +68,9 @@ enum IngestionError {
     /// The publisher started a new sequence epoch.
     #[error("publisher sequence restarted")]
     PublisherRestart,
+    /// A transport connection did not complete within the configured replay timeout.
+    #[error("event transport connect timed out")]
+    ConnectTimeout,
     /// The router is shutting down.
     #[error("event ingestion was cancelled")]
     Cancelled,
@@ -82,6 +87,7 @@ pub(super) async fn run_endpoint_worker(
     config: StatePlaneConfig,
     consumer: Arc<dyn EventConsumer>,
     cancellation: CancellationToken,
+    metrics: Arc<RouterMetrics>,
 ) {
     loop {
         if cancellation.is_cancelled() {
@@ -94,12 +100,14 @@ pub(super) async fn run_endpoint_worker(
             config,
             Arc::clone(&consumer),
             cancellation.child_token(),
+            &metrics,
         )
         .await;
         if cancellation.is_cancelled() {
             return;
         }
         if let Err(error) = result {
+            metrics.event_reconnects.fetch_add(1, Ordering::Relaxed);
             warn!(endpoint = endpoint.id().as_str(), %error, "event session stopped");
         }
         tokio::select! {
@@ -120,16 +128,17 @@ async fn run_session(
     config: StatePlaneConfig,
     consumer: Arc<dyn EventConsumer>,
     cancellation: CancellationToken,
+    metrics: &RouterMetrics,
 ) -> Result<(), IngestionError> {
     let mut subscriber = tokio::select! {
         () = cancellation.cancelled() => return Err(IngestionError::Cancelled),
-        result = EventSubscriber::connect(endpoint.event_address(), endpoint.event_topic()) => {
-            result?
+        result = timeout(config.replay_timeout, EventSubscriber::connect(endpoint.event_address(), endpoint.event_topic())) => {
+            result.map_err(|_| IngestionError::ConnectTimeout)??
         }
     };
     let mut replay = tokio::select! {
         () = cancellation.cancelled() => return Err(IngestionError::Cancelled),
-        result = ReplayClient::connect(endpoint.replay_address()) => result?,
+        result = timeout(config.replay_timeout, ReplayClient::connect(endpoint.replay_address())) => result.map_err(|_| IngestionError::ConnectTimeout)??,
     };
     let epoch = registry.begin_event_epoch(index).await;
     consumer.begin_epoch(endpoint.id(), epoch);
@@ -140,12 +149,14 @@ async fn run_session(
         &mut subscriber,
         &mut replay,
         config,
-        consumer,
+        Arc::clone(&consumer),
         cancellation,
         registry,
         index,
+        metrics,
     )
     .await;
+    consumer.invalidate(endpoint.id(), epoch);
     registry
         .record_event_state(index, epoch, EventState::Disconnected)
         .await;
@@ -167,6 +178,7 @@ async fn run_connected(
     cancellation: CancellationToken,
     registry: &EndpointRegistry,
     index: usize,
+    metrics: &RouterMetrics,
 ) -> Result<(), IngestionError> {
     let mut tracker = SequenceTracker::default();
     recover(
@@ -178,6 +190,7 @@ async fn run_connected(
         config,
         consumer.as_ref(),
         &cancellation,
+        metrics,
     )
     .await?;
     registry
@@ -188,18 +201,34 @@ async fn run_connected(
         epoch, "event stream synchronized"
     );
 
+    let mut health_tick = tokio::time::interval(config.reconnect_delay);
     loop {
         let frame = tokio::select! {
             () = cancellation.cancelled() => return Ok(()),
             frame = subscriber.receive() => frame?,
+            _ = health_tick.tick() => {
+                if !registry.event_session_current(index, epoch).await { return Err(IngestionError::PublisherRestart); }
+                continue;
+            }
         };
-        match tracker.classify(frame.sequence) {
+        match tracker.classify_frame(frame.sequence, &frame.payload) {
             SequenceAction::Accept => {
-                apply_frame(endpoint, epoch, &frame, &mut tracker, consumer.as_ref())?;
+                apply_frame(
+                    endpoint,
+                    epoch,
+                    &frame,
+                    &mut tracker,
+                    consumer.as_ref(),
+                    metrics,
+                )?;
             }
             SequenceAction::Duplicate => {}
             SequenceAction::Restart => return Err(IngestionError::PublisherRestart),
             SequenceAction::Gap { expected } => {
+                metrics.event_gaps.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .events_dropped
+                    .fetch_add(frame.sequence - expected, Ordering::Relaxed);
                 registry
                     .record_event_state(index, epoch, EventState::Recovering)
                     .await;
@@ -212,10 +241,19 @@ async fn run_connected(
                     config,
                     consumer.as_ref(),
                     &cancellation,
+                    metrics,
                 )
                 .await?;
-                if tracker.classify(frame.sequence) == SequenceAction::Accept {
-                    apply_frame(endpoint, epoch, &frame, &mut tracker, consumer.as_ref())?;
+                if tracker.classify_frame(frame.sequence, &frame.payload) == SequenceAction::Accept
+                {
+                    apply_frame(
+                        endpoint,
+                        epoch,
+                        &frame,
+                        &mut tracker,
+                        consumer.as_ref(),
+                        metrics,
+                    )?;
                 }
                 registry
                     .record_event_state(index, epoch, EventState::Synchronized)
@@ -243,7 +281,9 @@ async fn recover(
     config: StatePlaneConfig,
     consumer: &dyn EventConsumer,
     cancellation: &CancellationToken,
+    metrics: &RouterMetrics,
 ) -> Result<(), IngestionError> {
+    metrics.replay_requests.fetch_add(1, Ordering::Relaxed);
     let start = tracker.expected().unwrap_or(0);
     let operation = timeout(config.replay_timeout, async {
         replay.request(start).await?;
@@ -259,7 +299,7 @@ async fn recover(
                         config.replay_max_events,
                     )? {
                         SequenceAction::Accept => {
-                            apply_frame(endpoint, epoch, &frame, tracker, consumer)?;
+                            apply_frame(endpoint, epoch, &frame, tracker, consumer, metrics)?;
                         }
                         SequenceAction::Duplicate => {}
                         SequenceAction::Gap { .. } | SequenceAction::Restart => unreachable!(),
@@ -271,7 +311,11 @@ async fn recover(
     });
     tokio::select! {
         () = cancellation.cancelled() => Err(IngestionError::Cancelled),
-        result = operation => result.map_err(|_| IngestionError::ReplayTimeout)?,
+        result = operation => {
+            let result = result.map_err(|_| IngestionError::ReplayTimeout).and_then(std::convert::identity);
+            if result.is_err() { metrics.replay_failures.fetch_add(1, Ordering::Relaxed); }
+            result
+        },
     }
 }
 
@@ -324,11 +368,17 @@ fn apply_frame(
     frame: &PublishedEventFrame,
     tracker: &mut SequenceTracker,
     consumer: &dyn EventConsumer,
+    metrics: &RouterMetrics,
 ) -> Result<(), IngestionError> {
     if frame.topic.as_ref() != endpoint.event_topic().as_bytes() {
         return Err(IngestionError::Topic);
     }
     let batch = decode_event_batch(&frame.payload)?;
+    metrics.event_batches.fetch_add(1, Ordering::Relaxed);
+    metrics.event_bytes.fetch_add(
+        u64::try_from(frame.payload.len()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     consumer.apply(EventEnvelope {
         endpoint: endpoint.id().clone(),
         epoch,
@@ -336,7 +386,7 @@ fn apply_frame(
         received_at: Instant::now(),
         batch,
     });
-    tracker.accept(frame.sequence);
+    tracker.accept_frame(frame.sequence, &frame.payload);
     Ok(())
 }
 

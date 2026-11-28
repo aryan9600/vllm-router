@@ -3,9 +3,10 @@
 //! [`RouterMetrics`] lets proxy handlers update counters without asynchronous locks. Its text
 //! renderer takes point-in-time relaxed snapshots suitable for operational Prometheus metrics.
 
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Request forwarding and retry counters.
+/// Request forwarding and event recovery counters.
 #[derive(Debug, Default)]
 pub struct RouterMetrics {
     /// Client requests accepted by the proxy handler.
@@ -20,6 +21,13 @@ pub struct RouterMetrics {
     cache_affinity_routes: AtomicU64,
     /// Requests ordered only by the round-robin fallback.
     fallback_routes: AtomicU64,
+    pub(crate) event_batches: AtomicU64,
+    pub(crate) event_bytes: AtomicU64,
+    pub(crate) event_gaps: AtomicU64,
+    pub(crate) events_dropped: AtomicU64,
+    pub(crate) replay_requests: AtomicU64,
+    pub(crate) replay_failures: AtomicU64,
+    pub(crate) event_reconnects: AtomicU64,
 }
 
 impl RouterMetrics {
@@ -53,28 +61,32 @@ impl RouterMetrics {
         self.fallback_routes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Renders the Prometheus text format.
+    /// Renders a point-in-time snapshot; first-byte latency is not model TTFT.
     #[must_use]
     pub fn render(&self) -> String {
-        format!(
-            "# TYPE pcr_requests_total counter\n\
-             pcr_requests_total {}\n\
-             # TYPE pcr_upstream_attempts_total counter\n\
-             pcr_upstream_attempts_total {}\n\
-             # TYPE pcr_retries_total counter\n\
-             pcr_retries_total {}\n\
-             # TYPE pcr_failures_total counter\n\
-             pcr_failures_total {}\n\
-             # TYPE pcr_cache_affinity_routes_total counter\n\
-             pcr_cache_affinity_routes_total {}\n\
-             # TYPE pcr_fallback_routes_total counter\n\
-             pcr_fallback_routes_total {}\n",
-            self.requests.load(Ordering::Relaxed),
-            self.attempts.load(Ordering::Relaxed),
-            self.retries.load(Ordering::Relaxed),
-            self.failures.load(Ordering::Relaxed),
-            self.cache_affinity_routes.load(Ordering::Relaxed),
-            self.fallback_routes.load(Ordering::Relaxed)
-        )
+        let mut output = String::new();
+        for (name, value) in [
+            ("requests", &self.requests),
+            ("upstream_attempts", &self.attempts),
+            ("retries", &self.retries),
+            ("failures", &self.failures),
+            ("cache_affinity_routes", &self.cache_affinity_routes),
+            ("fallback_routes", &self.fallback_routes),
+            ("event_batches", &self.event_batches),
+            ("event_bytes", &self.event_bytes),
+            ("event_gaps", &self.event_gaps),
+            ("events_dropped", &self.events_dropped),
+            ("replay_requests", &self.replay_requests),
+            ("replay_failures", &self.replay_failures),
+            ("event_reconnects", &self.event_reconnects),
+        ] {
+            writeln!(
+                output,
+                "# TYPE pcr_{name}_total counter\npcr_{name}_total {}",
+                value.load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        output
     }
 }

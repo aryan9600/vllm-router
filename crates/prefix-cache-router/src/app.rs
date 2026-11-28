@@ -79,8 +79,8 @@ impl RouterServer {
         let residency = Arc::new(ConfirmedResidencyIndex::new(&config.cache_namespace));
         let registry = EndpointRegistry::new(config.endpoints, config.health);
         let health = HealthChecker::start(Arc::clone(&registry));
-        let state_plane = StatePlane::start(&registry, config.state, &residency);
         let metrics = Arc::new(RouterMetrics::default());
+        let state_plane = StatePlane::start(&registry, config.state, &residency, &metrics);
         let proxy = ProxyState::new(registry, residency, canonicalizer, config.retry, metrics);
         let app = Router::new()
             .route("/health", get(router_health))

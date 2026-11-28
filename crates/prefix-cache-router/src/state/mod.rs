@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::StatePlaneConfig;
 use crate::endpoint::{EndpointId, EndpointRegistry};
+use crate::metrics::RouterMetrics;
 
 pub(crate) use key::{BlockKey, RouterKeyDeriver};
 pub(crate) use residency::ConfirmedResidencyIndex;
@@ -41,6 +42,9 @@ pub(crate) trait EventConsumer: Send + Sync {
     /// Starts a new state generation for an endpoint connection.
     fn begin_epoch(&self, endpoint: &EndpointId, epoch: u64);
 
+    /// Invalidates a failed session immediately.
+    fn invalidate(&self, endpoint: &EndpointId, epoch: u64);
+
     /// Applies one validated event publication to the current endpoint generation.
     fn apply(&self, envelope: EventEnvelope);
 }
@@ -59,9 +63,10 @@ impl StatePlane {
         registry: &Arc<EndpointRegistry>,
         config: StatePlaneConfig,
         residency: &Arc<ConfirmedResidencyIndex>,
+        metrics: &Arc<RouterMetrics>,
     ) -> Self {
         let consumer: Arc<dyn EventConsumer> = residency.clone();
-        Self::start_with_consumer(registry, config, &consumer)
+        Self::start_with_consumer(registry, config, &consumer, metrics)
     }
 
     /// Starts one event-ingestion worker for each registered endpoint.
@@ -69,6 +74,7 @@ impl StatePlane {
         registry: &Arc<EndpointRegistry>,
         config: StatePlaneConfig,
         consumer: &Arc<dyn EventConsumer>,
+        metrics: &Arc<RouterMetrics>,
     ) -> Self {
         let cancellation = CancellationToken::new();
         let tasks = registry
@@ -83,6 +89,7 @@ impl StatePlane {
                     config,
                     Arc::clone(consumer),
                     cancellation.child_token(),
+                    Arc::clone(metrics),
                 ))
             })
             .collect();

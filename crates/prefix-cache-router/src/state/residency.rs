@@ -50,6 +50,8 @@ struct ConfirmedEndpointEntry {
 /// Mutable maps updated as one atomic event-consumer state.
 #[derive(Default)]
 struct ConfirmedResidencyState {
+    incompatible: HashSet<EndpointId>,
+    diagnostics: HashMap<EndpointId, (u64, u64)>,
     /// Current event epoch for each endpoint.
     active_epochs: HashMap<EndpointId, u64>,
     /// Sequence and receive time of the latest applied publication per endpoint.
@@ -109,6 +111,8 @@ impl ConfirmedResidencyIndex {
         stored: StoredBlockBatch,
     ) {
         if stored.block_size != self.block_size {
+            state.incompatible.insert(endpoint.clone());
+            state.diagnostics.entry(endpoint.clone()).or_default().0 += 1;
             state.block_size_mismatches = state.block_size_mismatches.saturating_add(1);
             warn!(
                 endpoint = endpoint.as_str(),
@@ -117,6 +121,19 @@ impl ConfirmedResidencyIndex {
                 received = stored.block_size,
                 "skipping cache blocks with a mismatched block size"
             );
+            return;
+        }
+        // The current index supports local GPU, full-attention group zero, without adapters.
+        if stored.group_id.get() != 0
+            || stored.lora_id.is_some()
+            || stored.lora_name.is_some()
+            || stored.medium != pcr_kv_events::CacheMedium::Gpu
+            || stored.locality.as_deref().is_some_and(|v| v != "LOCAL")
+            || stored
+                .cache_spec
+                .as_ref()
+                .is_some_and(|s| s.kind.as_ref() != "full_attention")
+        {
             return;
         }
         let namespace = self.keys.namespace(
@@ -133,6 +150,7 @@ impl ConfirmedResidencyIndex {
                     hash: parent_hash,
                 };
                 let Some(entry) = state.engine_block_index.get(&identity) else {
+                    state.diagnostics.entry(endpoint.clone()).or_default().1 += 1;
                     state.unknown_parent_events = state.unknown_parent_events.saturating_add(1);
                     warn!(
                         endpoint = endpoint.as_str(),
@@ -190,6 +208,12 @@ impl ConfirmedResidencyIndex {
         epoch: u64,
         removed: RemovedBlockBatch,
     ) {
+        if removed.group_id.get() != 0
+            || removed.medium != pcr_kv_events::CacheMedium::Gpu
+            || removed.locality.as_deref().is_some_and(|v| v != "LOCAL")
+        {
+            return;
+        }
         for hash in removed.engine_hashes {
             let identity = EngineBlockId {
                 endpoint: endpoint.clone(),
@@ -234,6 +258,26 @@ impl ConfirmedResidencyIndex {
                     .count()
             })
             .collect()
+    }
+
+    pub(crate) fn block_size(&self) -> usize {
+        self.block_size as usize
+    }
+
+    pub(crate) fn compatible(&self, endpoint: &EndpointId) -> bool {
+        !self.lock().incompatible.contains(endpoint)
+    }
+
+    pub(crate) fn status(&self, endpoint: &EndpointId) -> serde_json::Value {
+        let state = self.lock();
+        let (mismatches, parents) = state.diagnostics.get(endpoint).copied().unwrap_or_default();
+        serde_json::json!({
+            "entries": state.reverse.get(endpoint).map_or(0, HashSet::len),
+            "compatible": !state.incompatible.contains(endpoint),
+            "block_size_mismatches": mismatches, "unknown_parent_events": parents,
+            "last_sequence": state.last_applied.get(endpoint).map(|(seq, _)| *seq),
+            "last_event_age_seconds": state.last_applied.get(endpoint).map(|(_, at)| at.elapsed().as_secs_f64()),
+        })
     }
 
     /// Returns the active epoch for an endpoint.
@@ -293,7 +337,16 @@ impl EventConsumer for ConfirmedResidencyIndex {
             return;
         }
         clear_endpoint(&mut state, endpoint);
+        state.incompatible.remove(endpoint);
         state.active_epochs.insert(endpoint.clone(), epoch);
+    }
+
+    fn invalidate(&self, endpoint: &EndpointId, epoch: u64) {
+        let mut state = self.lock();
+        if state.active_epochs.get(endpoint) == Some(&epoch) {
+            clear_endpoint(&mut state, endpoint);
+            state.active_epochs.remove(endpoint);
+        }
     }
 
     /// Applies an event batch only when its endpoint epoch is current.
@@ -441,6 +494,67 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn incompatible_block_sizes_are_excluded_and_failed_sessions_clear_state() {
+        let index = index();
+        let endpoint = endpoint("a");
+        index.begin_epoch(&endpoint, 1);
+        index.apply(envelope(
+            &endpoint,
+            1,
+            0,
+            vec![stored(None, &[(10, &[1, 2])])],
+        ));
+        index.invalidate(&endpoint, 1);
+        assert_eq!(index.confirmed_key_count(&endpoint), 0);
+        index.apply(envelope(
+            &endpoint,
+            1,
+            1,
+            vec![stored(None, &[(11, &[1, 2])])],
+        ));
+        assert_eq!(index.confirmed_key_count(&endpoint), 0);
+        index.begin_epoch(&endpoint, 2);
+        let CacheEvent::BlockStored(mut wrong) = stored(None, &[(10, &[1, 2])]) else {
+            unreachable!()
+        };
+        wrong.block_size = 16;
+        index.apply(envelope(
+            &endpoint,
+            2,
+            0,
+            vec![CacheEvent::BlockStored(wrong)],
+        ));
+        assert!(!index.compatible(&endpoint));
+        assert_eq!(index.status(&endpoint)["block_size_mismatches"], 1);
+    }
+
+    #[test]
+    fn remote_removals_do_not_remove_local_residency() {
+        let index = index();
+        let endpoint = endpoint("a");
+        index.begin_epoch(&endpoint, 1);
+        index.apply(envelope(
+            &endpoint,
+            1,
+            0,
+            vec![stored(None, &[(10, &[1, 2])])],
+        ));
+        let CacheEvent::BlockRemoved(mut remote) = removed(&[10]) else {
+            unreachable!()
+        };
+        remote.locality = Some("REMOTE".into());
+        index.apply(envelope(
+            &endpoint,
+            1,
+            1,
+            vec![CacheEvent::BlockRemoved(remote)],
+        ));
+        assert_eq!(index.confirmed_key_count(&endpoint), 1);
+        index.apply(envelope(&endpoint, 1, 2, vec![removed(&[10])]));
+        assert_eq!(index.confirmed_key_count(&endpoint), 0);
+    }
 
     #[test]
     fn stores_a_root_and_its_incremental_extension() {

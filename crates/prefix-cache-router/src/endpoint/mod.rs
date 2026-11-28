@@ -259,6 +259,8 @@ pub struct EndpointRegistry {
     runtime: Vec<Mutex<EndpointRuntime>>,
     /// Lock-free immutable view consumed by request routing.
     snapshot: ArcSwap<EndpointSnapshot>,
+    /// Serializes snapshot construction so an older builder cannot overwrite a newer view.
+    publication: Mutex<()>,
     /// Thresholds and timing used by the health checker.
     health_config: HealthConfig,
 }
@@ -284,8 +286,22 @@ impl EndpointRegistry {
             endpoints,
             runtime,
             snapshot: ArcSwap::from_pointee(EndpointSnapshot::default()),
+            publication: Mutex::new(()),
             health_config,
         })
+    }
+
+    /// Returns per-endpoint diagnostics without exposing token data.
+    pub(crate) async fn status(&self) -> Vec<serde_json::Value> {
+        let mut output = Vec::new();
+        for (endpoint, runtime) in self.endpoints.iter().zip(&self.runtime) {
+            let runtime = runtime.lock().await;
+            output.push(serde_json::json!({"id": endpoint.id().as_str(),
+                "healthy": runtime.health == HealthState::Healthy,
+                "base_url": endpoint.request_uri("/").expect("validated URL").to_string(),
+                "event_state": format!("{:?}", runtime.event_state), "epoch": runtime.event_epoch}));
+        }
+        output
     }
 
     /// Loads the current immutable snapshot.
@@ -314,6 +330,10 @@ impl EndpointRegistry {
         } else {
             runtime.consecutive_failures = runtime.consecutive_failures.saturating_add(1);
             if runtime.consecutive_failures >= self.health_config.failure_threshold {
+                if runtime.health != HealthState::Unhealthy {
+                    runtime.event_epoch = runtime.event_epoch.wrapping_add(1);
+                    runtime.event_state = EventState::Disconnected;
+                }
                 runtime.health = HealthState::Unhealthy;
             }
         }
@@ -332,6 +352,11 @@ impl EndpointRegistry {
         epoch
     }
 
+    pub(crate) async fn event_session_current(&self, index: usize, epoch: u64) -> bool {
+        let runtime = self.runtime[index].lock().await;
+        runtime.event_epoch == epoch && runtime.health != HealthState::Unhealthy
+    }
+
     /// Updates event validity when the supplied generation is still current.
     pub(crate) async fn record_event_state(&self, index: usize, epoch: u64, state: EventState) {
         let mut runtime = self.runtime[index].lock().await;
@@ -345,6 +370,7 @@ impl EndpointRegistry {
 
     /// Rebuilds the request view from all current HTTP-healthy endpoint states.
     async fn publish_snapshot(&self) {
+        let _publication = self.publication.lock().await;
         let mut healthy = Vec::new();
         for (endpoint, runtime) in self.endpoints.iter().zip(&self.runtime) {
             let runtime = runtime.lock().await;
@@ -403,5 +429,19 @@ mod tests {
         let view = &snapshot.healthy()[0];
         assert_eq!(view.epoch(), 1);
         assert_eq!(view.event_state(), EventState::Synchronized);
+
+        registry.record_health(0, false).await;
+        assert!(registry.snapshot().healthy().is_empty());
+        assert!(!registry.event_session_current(0, epoch).await);
+        registry
+            .record_event_state(0, epoch, EventState::Synchronized)
+            .await;
+        registry.record_health(0, true).await;
+        let recovered = registry.snapshot();
+        assert_ne!(recovered.healthy()[0].epoch(), epoch);
+        assert_eq!(
+            recovered.healthy()[0].event_state(),
+            EventState::Disconnected
+        );
     }
 }
