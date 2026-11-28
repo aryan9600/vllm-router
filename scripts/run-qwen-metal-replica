@@ -12,6 +12,10 @@ replay_port=$3
 topic=$4
 python_bin=${VLLM_PYTHON:-.venv/bin/python}
 model=${VLLM_MODEL:-Qwen/Qwen2.5-0.5B-Instruct}
+model_path=${VLLM_MODEL_PATH:-$model}
+revision=${VLLM_REVISION:-7ae557604adf67be50417f59c2c2f167def9a775}
+max_model_len=${VLLM_MAX_MODEL_LEN:-2048}
+block_count=${VLLM_BLOCK_COUNT:-256}
 kv_config=$(printf \
     '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:%s",'\
 '"replay_endpoint":"tcp://127.0.0.1:%s","buffer_steps":1000,"topic":"%s"}' \
@@ -21,12 +25,15 @@ exec env \
     PYTHONHASHSEED=0 \
     VLLM_SERVER_DEV_MODE=1 \
     VLLM_METAL_USE_PAGED_ATTENTION=1 \
-    "$python_bin" -m vllm.entrypoints.cli.main serve "$model" \
+    "$python_bin" -m vllm.entrypoints.cli.main serve "$model_path" \
     --host 127.0.0.1 \
     --port "$http_port" \
-    --max-model-len 128 \
+    --revision "$revision" \
+    --tokenizer-revision "$revision" \
+    --served-model-name "$model" \
+    --max-model-len "$max_model_len" \
     --block-size 16 \
-    --num-gpu-blocks-override 8 \
+    --num-gpu-blocks-override "$block_count" \
     --enable-prefix-caching \
     --prefix-caching-hash-algo sha256_cbor \
     --kv-events-config "$kv_config" \

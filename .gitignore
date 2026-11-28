@@ -3,3 +3,8 @@
 /.venv/
 /.venv-py314/
 
+
+/bench/results/
+__pycache__/
+*.pyc
+/tools/results/
