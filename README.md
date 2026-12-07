@@ -1,7 +1,7 @@
 # AtlasKV
 
 AtlasKV is a Rust inference gateway that routes requests across vLLM replicas serving the same
-model. When a coding agent sends the same source file on its next turn, one replica may already
+model. When a client the same tokens on its next turn, one replica may already
 have most of the prompt in its KV cache. AtlasKV tracks which replica holds that prefix and
 whether it has room to process the rest.
 
