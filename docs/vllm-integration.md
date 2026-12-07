@@ -62,7 +62,10 @@ flowchart TD
     T -->|No| U["Continue without prefix matches"]
     K --> E["Read healthy, compatible endpoints and exclude previous attempts"]
     U --> E
-    E --> Mode{"Configured policy?"}
+    E --> Fit["Estimate prefill for each worker and apply optional budget"]
+    Fit -->|Unknown prompt with budget enabled| Unknown["Return 422"]
+    Fit -->|No worker fits budget| Full["Return 503"]
+    Fit -->|Candidates remain| Mode{"Configured policy?"}
     Mode -->|least_outstanding| Min["Prefer fewest outstanding attempts"]
     Mode -->|load_aware| G["Keep workers within minimum reconciled count plus slack"]
     G --> Match{"Any contiguous prefix match in synchronized residency?"}
@@ -75,6 +78,8 @@ flowchart TD
     Send -->|Eligible pre-commit retry| Retry["Release attempt reservation"]
     Retry --> E
     Send -->|Commit response| Stream["Forward response with placement headers"]
+    Stream -->|First observed generation on an eligible stream| Decode["Release prefill charge"]
+    Decode --> Done
     Stream --> Done["Release reservation and permit on completion, error or drop"]
 ```
 
@@ -379,7 +384,9 @@ scrape leaves the local count as the only input. These counts often describe the
 example, two local attempts and two engine requests yield a reconciled count of two. The engine
 publishes aggregates, so overlap with direct traffic can only be estimated.
 
-The gateway keeps workers within `minimum + load_slack` of this reconciled count. Among them it
+If a prefill budget is configured, the gateway first excludes workers whose charge would exceed it.
+The load guard uses the minimum reconciled count among the remaining workers. The gateway keeps
+workers within `minimum + load_slack` of that count. Among them it
 prefers the longest contiguous prefix, then the lowest reconciled count. If workers are still tied
 with known local prefill and no excess engine requests, it prefers the lowest reserved prefill.
 Remaining ties rotate. The troubleshooting policy `least_outstanding` uses local attempt counts
@@ -410,8 +417,32 @@ For plain text completions and supported chats, the proxy returns `x-pcr-prompt-
 `x-pcr-estimated-prefill-tokens`. An explicit output cap produces `x-pcr-output-budget-tokens`.
 For multiple choices the budget is the per-choice cap times `n`. Chat uses
 `max_completion_tokens` when supplied and otherwise uses `max_tokens`. Unknown dimensions omit
-their corresponding headers. Token reservations feed placement and diagnostics. They do not enforce
-token limits or predict a TTFT.
+their corresponding headers.
+
+### When a warm worker has too little prefill capacity
+
+Suppose `routing.max_prefill_tokens_per_worker` is 4096. A request with a 2048-token prompt
+arrives. The gateway applies the following test independently to each healthy, compatible worker.
+
+| Worker | Already reserved | Confirmed prefix | New prefill charge | Total if placed | Fits? |
+| --- | ---: | ---: | ---: | ---: | --- |
+| A | 1024 | 0 | 2048 | 3072 | Yes |
+| B | 3584 | 1024 | 1024 | 4608 | No |
+
+A gets the request. Now suppose an earlier stream on B starts generating and releases 2048 tokens
+of prefill. B has 1536 reserved. An identical new request would bring B to 2560, so its prefix can
+win if B passes the load guard. The earlier stream still counts as outstanding on B during decode.
+
+If every eligible worker exceeds the budget, the gateway returns HTTP 503 with error code
+`prefill_budget_exhausted`. If a prompt's token length is unknown, it returns HTTP 422 with
+`unknown_prefill` when the budget is enabled. Both checks happen before sending to a worker.
+With the budget omitted, unknown-length prompts can still use load-based placement.
+The `least_outstanding` policy gives no cache credit and charges the full known prompt length.
+
+This cap covers estimates made by one gateway. Direct worker traffic and reservations issued by
+other gateways are outside its accounting. Eviction or recomputation can change the actual GPU
+work after selection. The global in-flight limit continues to bound simultaneous gateway requests,
+including decode and attempts with an estimated prefill charge of zero.
 
 ## Reading a live decision
 

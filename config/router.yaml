@@ -5,6 +5,8 @@ routing:
   policy: load_aware
   # A worker may exceed the lowest request count by this much and still compete on prefix length.
   load_slack: 2
+  # Optional cap on this gateway's estimated unfinished prefill tokens on each worker.
+  # max_prefill_tokens_per_worker: 4096
 
 limits:
   max_body_bytes: 4194304

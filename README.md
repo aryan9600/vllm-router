@@ -17,6 +17,7 @@ and `pcr-kv-events`.
   bounded replay, and invalidation after detected failures.
 - Cache-aware placement reconciles engine queue and running counts with local outstanding requests.
   It reserves estimated prefill at dispatch and releases it on observed generation when available.
+  An optional per-worker token budget admits only attempts whose estimated prefill fits.
   Output budgets stay reserved until the attempt ends.
 - Request-count admission limits, bounded bodies, connect/upload/first-response/stream/total
   deadlines, pre-commit retries, and bounded gateway shutdown.
@@ -26,8 +27,9 @@ and `pcr-kv-events`.
 - Real-engine tokenizer parity and cache-hit checks, a streaming demo, and recorded-event tests.
 
 Affinity supports string completions and plain-text chat using the pinned Qwen template.
-Tool calls, multimodal messages, batched prompts, adapters and salted requests use load-based
-placement. The gateway tracks local GPU blocks in full-attention cache group zero. When a client
+By default, tool calls, multimodal messages, batched prompts, adapters and salted requests use
+load-based placement. Enabling the prefill budget rejects unknown prompt lengths with HTTP 422.
+The gateway tracks local GPU blocks in full-attention cache group zero. When a client
 disconnects, the gateway drops the upstream body and releases its reservation. Worker-side metrics
 and logs show whether the engine also stopped generation.
 

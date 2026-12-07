@@ -30,6 +30,12 @@ impl RequestGuard {
             finished: false,
         }
     }
+    /// Admission rejected this request before the gateway could reserve a worker for this attempt.
+    pub(crate) fn reject(mut self) {
+        self.finished = true;
+        self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn finish(&mut self, success: bool) {
         if !self.finished {
             self.finished = true;

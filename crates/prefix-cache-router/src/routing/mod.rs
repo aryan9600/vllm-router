@@ -97,6 +97,21 @@ pub(crate) struct Selection {
     pub(crate) reason: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementError {
+    NoEligibleWorker,
+    PrefillBudgetExhausted,
+    UnknownPrefill,
+}
+
+struct Candidate {
+    endpoint: EndpointView,
+    matched_tokens: usize,
+    pressure: usize,
+    local_prefill: Option<usize>,
+    work: AttemptWork,
+}
+
 /// Chooses a worker for each upstream attempt and accounts for its outstanding work.
 pub(crate) struct Scheduler {
     config: RoutingConfig,
@@ -119,17 +134,71 @@ impl Scheduler {
         }
     }
 
-    /// Returns a reserved worker from the healthy snapshot, or `None` when none are eligible.
-    /// Retries supply the IDs already tried. Holding the scheduling lock through the increment
-    /// lets the next selector see this attempt even before the worker receives the request.
+    /// Calculate the per-worker charge using the same snapshot and match that will be reserved.
+    /// With an explicit budget, unknown prompt lengths cannot safely spend a reservation.
+    fn candidates(
+        &self,
+        endpoints: Vec<EndpointView>,
+        loads: &HashMap<EndpointId, Load>,
+        request: &RequestWork,
+        engine: &HashMap<EndpointId, usize>,
+    ) -> Result<Vec<Candidate>, PlacementError> {
+        let limit = self.config.max_prefill_tokens_per_worker;
+        let load_aware = self.config.policy == RoutingPolicy::LoadAware;
+        let matches = if load_aware && let Some(prompt) = &request.prompt {
+            let start = Instant::now();
+            let lengths = self
+                .residency
+                .confirmed_prefix_lengths(&prompt.keys, &endpoints);
+            self.metrics.index_walk.observe(start.elapsed());
+            lengths
+        } else {
+            vec![0; endpoints.len()]
+        };
+        let mut candidates = Vec::with_capacity(endpoints.len());
+        for (endpoint, blocks) in endpoints.into_iter().zip(matches) {
+            let id = endpoint.endpoint().id();
+            let load = loads.get(id);
+            let prefill = load.map_or(0, |l| l.reserved_prefill);
+            let matched_tokens = blocks * self.residency.block_size();
+            let work = request.estimate(matched_tokens);
+            if let Some(limit) = limit {
+                let charge = work.prefill.ok_or(PlacementError::UnknownPrefill)?;
+                if charge > limit.get().saturating_sub(prefill) {
+                    continue;
+                }
+            }
+            let outstanding = load.map_or(0, |l| l.outstanding);
+            let pressure = if load_aware {
+                outstanding.max(engine.get(id).copied().unwrap_or(0))
+            } else {
+                outstanding
+            };
+            let complete = pressure == outstanding && load.is_none_or(|l| l.unknown_prefill == 0);
+            candidates.push(Candidate {
+                endpoint,
+                work,
+                pressure,
+                matched_tokens,
+                local_prefill: complete.then_some(prefill),
+            });
+        }
+        if candidates.is_empty() {
+            return Err(PlacementError::PrefillBudgetExhausted);
+        }
+        Ok(candidates)
+    }
+
+    /// Capacity filtering, ranking and charging share a lock. A retry excludes earlier endpoints
+    /// and evaluates fresh worker reservations before charging its next attempt.
     pub(crate) fn select(
         &self,
         snapshot: &EndpointSnapshot,
         request: &RequestWork,
         request_counts: &HashMap<EndpointId, usize>,
         excluded: &[EndpointId],
-    ) -> Option<Selection> {
-        let mut candidates: Vec<_> = snapshot
+    ) -> Result<Selection, PlacementError> {
+        let mut endpoints: Vec<_> = snapshot
             .healthy()
             .iter()
             .filter(|e| {
@@ -138,69 +207,51 @@ impl Scheduler {
             })
             .cloned()
             .collect();
-        if candidates.is_empty() {
-            return None;
+        let count = endpoints.len();
+        if count == 0 {
+            return Err(PlacementError::NoEligibleWorker);
         }
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = candidates.len();
-        // The filters retain candidate order. Rotation decides ties that survive every comparison.
-        candidates.rotate_left(state.cursor % count);
+        endpoints.rotate_left(state.cursor % count);
+        let mut candidates = self.candidates(endpoints, &state.loads, request, request_counts)?;
         state.cursor = state.cursor.wrapping_add(1);
-        let pressure = |e: &EndpointView| {
-            let id = e.endpoint().id();
-            let local = state.loads.get(id).map_or(0, |load| load.outstanding);
-            if self.config.policy == RoutingPolicy::LoadAware {
-                // A dispatched request can appear in both counts by the time the scrape arrives.
-                local.max(request_counts.get(id).copied().unwrap_or(0))
-            } else {
-                local
-            }
-        };
-        let mut matched_blocks = 0;
         if self.config.policy == RoutingPolicy::LoadAware {
-            let minimum = candidates.iter().map(&pressure).min()?;
-            candidates.retain(|e| pressure(e) <= minimum.saturating_add(self.config.load_slack));
+            let count = candidates.len();
+            let minimum = candidates
+                .iter()
+                .map(|c| c.pressure)
+                .min()
+                .expect("eligible worker");
+            candidates.retain(|c| c.pressure <= minimum.saturating_add(self.config.load_slack));
             if candidates.len() < count {
                 self.metrics
                     .load_filtered_routes
                     .fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(prompt) = &request.prompt {
-                let start = Instant::now();
-                let matches = self
-                    .residency
-                    .confirmed_prefix_lengths(&prompt.keys, &candidates);
-                self.metrics.index_walk.observe(start.elapsed());
-                matched_blocks = matches.iter().copied().max().unwrap_or_default();
-                candidates = candidates
-                    .into_iter()
-                    .zip(matches)
-                    .filter_map(|(e, blocks)| (blocks == matched_blocks).then_some(e))
-                    .collect();
-            }
         }
-        let minimum = candidates.iter().map(&pressure).min()?;
-        candidates.retain(|e| pressure(e) == minimum);
-        // An unknown prompt or an engine count above the local count leaves some prefill
-        // unaccounted for. Comparing those totals could favor the least understood worker.
-        let compare_prefill = self.config.policy == RoutingPolicy::LoadAware
-            && candidates.iter().all(|e| {
-                let load = state.loads.get(e.endpoint().id());
-                load.is_none_or(|l| l.unknown_prefill == 0)
-                    && pressure(e) == load.map_or(0, |l| l.outstanding)
-            });
-        if compare_prefill {
-            candidates.sort_by_key(|e| {
-                state
-                    .loads
-                    .get(e.endpoint().id())
-                    .map_or(0, |l| l.reserved_prefill)
-            });
+        // Compare locality first, then pressure. Only break remaining ties by prefill when
+        // every tied worker's known reservations account for its reconciled request count.
+        let best = candidates
+            .iter()
+            .map(|c| (std::cmp::Reverse(c.matched_tokens), c.pressure))
+            .min()
+            .expect("eligible worker");
+        candidates.retain(|c| (std::cmp::Reverse(c.matched_tokens), c.pressure) == best);
+        if self.config.policy == RoutingPolicy::LoadAware
+            && candidates.iter().all(|c| c.local_prefill.is_some())
+        {
+            candidates.sort_by_key(|c| c.local_prefill);
         }
-        let reason = if matched_blocks > 0 {
+        let Candidate {
+            endpoint,
+            work,
+            matched_tokens,
+            ..
+        } = candidates.remove(0);
+        let reason = if matched_tokens > 0 {
             self.metrics
                 .cache_affinity_routes
                 .fetch_add(1, Ordering::Relaxed);
@@ -209,18 +260,15 @@ impl Scheduler {
             self.metrics.fallback_routes.fetch_add(1, Ordering::Relaxed);
             "least_outstanding"
         };
-        let endpoint = candidates.remove(0);
         let id = endpoint.endpoint().id().clone();
         let load = state.loads.entry(id.clone()).or_default();
-        let matched_tokens = matched_blocks * self.residency.block_size();
-        let work = request.estimate(matched_tokens);
         load.reserved_prefill += work.prefill.unwrap_or(0);
         load.reserved_output += u64::from(work.output.unwrap_or(0));
         load.unknown_prefill += usize::from(work.prefill.is_none());
         load.unknown_output += usize::from(work.output.is_none());
         load.outstanding += 1;
         load.selected += 1;
-        Some(Selection {
+        Ok(Selection {
             endpoint,
             reservation: Reservation {
                 state: Arc::clone(&self.state),
@@ -283,6 +331,7 @@ mod tests {
                 RoutingConfig {
                     policy,
                     load_slack: slack,
+                    ..RoutingConfig::default()
                 },
                 Arc::new(ConfirmedResidencyIndex::new(&namespace)),
                 Arc::new(RouterMetrics::default()),
@@ -290,54 +339,62 @@ mod tests {
             snapshot,
         )
     }
-    #[test]
-    fn real_corpus_affinity_yields_to_load_guard() {
+    /// Replay the captured three-block store on B and derive keys from the same token IDs.
+    fn warm_prefix(scheduler: &mut Scheduler, snapshot: &EndpointSnapshot) -> work::Prompt {
         use crate::state::{EventConsumer, EventEnvelope, RouterKeyDeriver};
         let corpus = pcr_kv_events::EventCorpus::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../corpus/vllm-metal-qwen2.5-0.5b-instruct/wire-corpus.yaml"),
         )
         .unwrap();
+        let config = CacheNamespaceConfig {
+            model_revision: "test".into(),
+            tokenizer_revision: "test".into(),
+            tokenizer_path: "unused".into(),
+            block_size: 16,
+        };
+        scheduler.residency = Arc::new(ConfirmedResidencyIndex::new(&config));
+        let warm = snapshot.healthy()[1].endpoint().id().clone();
+        scheduler.residency.begin_epoch(&warm, 1);
+        let frame = corpus.frames[0].decode().unwrap();
+        let batch = pcr_kv_events::decode_event_batch(&frame.payload).unwrap();
+        let tokens: Vec<_> = batch
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                pcr_kv_events::CacheEvent::BlockStored(stored) => Some(
+                    stored
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.token_ids.iter().map(|t| t.get())),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        scheduler.residency.apply(EventEnvelope {
+            endpoint: warm.clone(),
+            epoch: 1,
+            sequence: frame.sequence,
+            received_at: Instant::now(),
+            batch,
+        });
+        let keys = RouterKeyDeriver::new(&config).request_keys(&tokens, 16);
+        work::Prompt {
+            tokens: tokens.len(),
+            keys,
+        }
+    }
+
+    #[test]
+    fn real_corpus_affinity_yields_to_load_guard() {
         for slack in [0, 1] {
             let (mut scheduler, snapshot) = scheduler(RoutingPolicy::LoadAware, slack);
-            let config = CacheNamespaceConfig {
-                model_revision: "test".into(),
-                tokenizer_revision: "test".into(),
-                tokenizer_path: "unused".into(),
-                block_size: 16,
-            };
-            scheduler.residency = Arc::new(ConfirmedResidencyIndex::new(&config));
             let warm = snapshot.healthy()[1].endpoint().id().clone();
-            scheduler.residency.begin_epoch(&warm, 1);
-            let frame = corpus.frames[0].decode().unwrap();
-            let batch = pcr_kv_events::decode_event_batch(&frame.payload).unwrap();
-            let tokens: Vec<_> = batch
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    pcr_kv_events::CacheEvent::BlockStored(stored) => Some(
-                        stored
-                            .blocks
-                            .iter()
-                            .flat_map(|b| b.token_ids.iter().map(|t| t.get())),
-                    ),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            scheduler.residency.apply(EventEnvelope {
-                endpoint: warm.clone(),
-                epoch: 1,
-                sequence: frame.sequence,
-                received_at: Instant::now(),
-                batch,
-            });
-            let keys = RouterKeyDeriver::new(&config).request_keys(&tokens, 16);
+            let mut prompt = warm_prefix(&mut scheduler, &snapshot);
+            prompt.tokens += 3;
             let request = RequestWork {
-                prompt: Some(work::Prompt {
-                    tokens: tokens.len() + 3,
-                    keys,
-                }),
+                prompt: Some(prompt),
                 output_budget: Some(64),
             };
             let first = scheduler
@@ -408,7 +465,7 @@ mod tests {
         assert!(
             scheduler
                 .select(&snapshot, &RequestWork::default(), &HashMap::new(), &ids)
-                .is_none()
+                .is_err()
         );
         assert_eq!(
             scheduler
@@ -462,6 +519,133 @@ mod tests {
             .select(&snapshot, &request(15), &external, &[])
             .unwrap();
         assert_eq!(next.endpoint.endpoint().id(), &a);
+    }
+
+    fn cold_request(tokens: usize) -> RequestWork {
+        RequestWork {
+            prompt: Some(work::Prompt {
+                tokens,
+                keys: Vec::new(),
+            }),
+            output_budget: None,
+        }
+    }
+
+    #[test]
+    fn budget_spills_from_warm_worker_and_decode_reopens_it() {
+        let (mut scheduler, snapshot) = scheduler(RoutingPolicy::LoadAware, 2);
+        scheduler.config.max_prefill_tokens_per_worker = std::num::NonZeroUsize::new(192);
+        let mut prompt = warm_prefix(&mut scheduler, &snapshot);
+        assert_eq!(prompt.tokens, 48);
+        prompt.tokens += 48;
+        let request = RequestWork {
+            prompt: Some(prompt),
+            output_budget: Some(32),
+        };
+        let a = snapshot.healthy()[0].endpoint().id();
+        let b = snapshot.healthy()[1].endpoint().id();
+        let counts = HashMap::new();
+        let on = |request: &RequestWork, exclude: &EndpointId| {
+            scheduler.select(&snapshot, request, &counts, std::slice::from_ref(exclude))
+        };
+
+        let _a1 = on(&cold_request(48), b).unwrap();
+        let mut b1 = on(&cold_request(96), a).unwrap();
+        let _b2 = on(&cold_request(72), a).unwrap();
+        // A needs 96 and has 144 free. Warm B needs 48 but has only 24 free.
+        let spill = scheduler.select(&snapshot, &request, &counts, &[]).unwrap();
+        assert_eq!(spill.endpoint.endpoint().id(), a);
+        assert_eq!(spill.reservation.work.prefill, Some(96));
+        assert_eq!(scheduler.status(b)["reserved_prefill_tokens"], 168);
+        assert!(matches!(
+            on(&request, a),
+            Err(PlacementError::PrefillBudgetExhausted)
+        ));
+
+        b1.reservation.mark_decode_started();
+        let warm = scheduler.select(&snapshot, &request, &counts, &[]).unwrap();
+        assert_eq!(warm.endpoint.endpoint().id(), b);
+        assert_eq!(warm.matched_tokens, 48);
+        assert_eq!(scheduler.status(b)["reserved_prefill_tokens"], 120);
+        assert_eq!(scheduler.status(b)["outstanding"], 3);
+    }
+
+    #[test]
+    fn full_match_can_fit_at_capacity_only_under_cache_aware_policy() {
+        for policy in [RoutingPolicy::LoadAware, RoutingPolicy::LeastOutstanding] {
+            let (mut scheduler, snapshot) = scheduler(policy, 0);
+            scheduler.config.max_prefill_tokens_per_worker = std::num::NonZeroUsize::new(48);
+            let prompt = warm_prefix(&mut scheduler, &snapshot);
+            let request = RequestWork {
+                prompt: Some(prompt),
+                output_budget: None,
+            };
+            let exclude = std::slice::from_ref(snapshot.healthy()[0].endpoint().id());
+            let counts = HashMap::new();
+            let _active = scheduler
+                .select(&snapshot, &cold_request(48), &counts, exclude)
+                .unwrap();
+            let next = scheduler.select(&snapshot, &request, &counts, exclude);
+            match policy {
+                RoutingPolicy::LoadAware => {
+                    assert_eq!(next.unwrap().reservation.work.prefill, Some(0));
+                }
+                RoutingPolicy::LeastOutstanding => {
+                    assert!(matches!(next, Err(PlacementError::PrefillBudgetExhausted)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_attempts_cannot_claim_the_same_capacity() {
+        let (mut scheduler, snapshot) = scheduler(RoutingPolicy::LoadAware, 0);
+        scheduler.config.max_prefill_tokens_per_worker = std::num::NonZeroUsize::new(4096);
+        let b = std::slice::from_ref(snapshot.healthy()[1].endpoint().id());
+        let counts = HashMap::new();
+        let start = std::sync::Barrier::new(8);
+        let select = || {
+            start.wait();
+            scheduler.select(&snapshot, &cold_request(1024), &counts, b)
+        };
+        // Hold every successful reservation until all eight placements have returned.
+        let results = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(select)).collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let a = snapshot.healthy()[0].endpoint().id();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 4);
+        assert!(
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .all(|e| *e == PlacementError::PrefillBudgetExhausted)
+        );
+        assert_eq!(scheduler.status(a)["reserved_prefill_tokens"], 4096);
+
+        // Even though A is the engine's least-loaded worker, only B fits the next attempt.
+        drop(results);
+        let busy = scheduler
+            .select(&snapshot, &cold_request(4096), &counts, b)
+            .unwrap();
+        let engine = HashMap::from([(b[0].clone(), 10)]);
+        let spill = scheduler
+            .select(&snapshot, &cold_request(1), &engine, &[])
+            .unwrap();
+        assert_eq!(spill.endpoint.endpoint().id(), &b[0]);
+        drop((busy, spill));
+        assert_eq!(scheduler.status(a)["reserved_prefill_tokens"], 0);
+        assert!(matches!(
+            scheduler.select(&snapshot, &RequestWork::default(), &counts, b),
+            Err(PlacementError::UnknownPrefill)
+        ));
+        assert!(matches!(
+            scheduler.select(&snapshot, &cold_request(4097), &counts, b),
+            Err(PlacementError::PrefillBudgetExhausted)
+        ));
     }
 
     #[test]

@@ -91,7 +91,7 @@ impl RouterServer {
             "telemetry": {"interval_s": config.telemetry.interval.as_secs_f64(),
                 "timeout_s": config.telemetry.timeout.as_secs_f64(), "stale_after_s": config.telemetry.stale_after.as_secs_f64(),
                 "max_body_bytes": config.telemetry.max_body_bytes},
-            "routing_parameters": {"load_slack": config.routing.load_slack},
+            "routing_parameters": config.routing,
             "health": {"interval_s": config.health.interval.as_secs_f64(), "timeout_s": config.health.timeout.as_secs_f64(), "failure_threshold": config.health.failure_threshold},
             "state": {"replay_timeout_s": config.state.replay_timeout.as_secs_f64(), "replay_max_events": config.state.replay_max_events, "reconnect_delay_s": config.state.reconnect_delay.as_secs_f64()},
             "event_sources": config.endpoints.iter().map(|e| serde_json::json!({

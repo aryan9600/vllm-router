@@ -23,12 +23,14 @@ use tracing::warn;
 
 use self::body::{CommittedBody, RequestGuard};
 use self::headers::remove_hop_by_hop;
+use axum::response::IntoResponse;
+
 use crate::canonicalize::CompletionCanonicalizer;
 use crate::config::{LimitsConfig, RetryConfig, RoutingConfig, RoutingPolicy};
 use crate::endpoint::{Endpoint, EndpointRegistry, EventState};
 use crate::metrics::RouterMetrics;
 use crate::routing::work::{RequestWork, output_budget};
-use crate::routing::{Scheduler, Selection};
+use crate::routing::{PlacementError, Scheduler, Selection};
 use crate::state::ConfirmedResidencyIndex;
 use crate::telemetry::TelemetryStore;
 
@@ -252,11 +254,12 @@ pub(crate) async fn forward(
     for attempt in 0..state.retry.max_attempts {
         let snapshot = state.registry.snapshot();
         let engine = state.engine_request_counts();
-        let Some(selection) = state
+        let selection = match state
             .scheduler
             .select(&snapshot, &work, &engine, &attempted)
-        else {
-            break;
+        {
+            Ok(selection) => selection,
+            Err(error) => return placement_failure(error, last_status, guard),
         };
         let endpoint = selection.endpoint.endpoint();
         attempted.push(endpoint.id().clone());
@@ -368,6 +371,26 @@ async fn send_attempt(
     };
     Ok((parts, incoming, first))
 }
+/// Preserve the last upstream failure when a retry has run out of eligible workers.
+fn placement_failure(
+    error: PlacementError,
+    last_status: StatusCode,
+    mut guard: RequestGuard,
+) -> Response<Body> {
+    let (status, code) = match error {
+        PlacementError::NoEligibleWorker => {
+            guard.finish(false);
+            return status_response(last_status);
+        }
+        PlacementError::UnknownPrefill => (StatusCode::UNPROCESSABLE_ENTITY, "unknown_prefill"),
+        PlacementError::PrefillBudgetExhausted => {
+            (StatusCode::SERVICE_UNAVAILABLE, "prefill_budget_exhausted")
+        }
+    };
+    guard.reject();
+    (status, axum::Json(json!({"error": {"code": code}}))).into_response()
+}
+
 fn status_response(status: StatusCode) -> Response<Body> {
     Response::builder()
         .status(status)

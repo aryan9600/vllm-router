@@ -72,10 +72,11 @@ The integration tools in `tools/` exercise real engines. The protocol tests unde
 2. Buffer the original request bytes for forwarding and retry. A blocking worker tokenizes string
    completion prompts or renders and tokenizes supported Qwen chat messages. It holds a reference
    to the admission permit until encoding finishes, even if the HTTP handler times out. An unknown
-   prompt shape can still be forwarded with an unknown prefill estimate.
+   prompt shape can be forwarded when the per-worker prefill budget is disabled.
 3. Select healthy, compatible workers excluding those already attempted. Under one scheduling
-   mutex, apply the load guard, score contiguous prefixes, and choose among ties by reconciled
-   request count and known reserved prefill. The load-only troubleshooting policy uses local counts.
+   mutex, calculate each worker's prefill charge and exclude workers that exceed the configured
+   budget. Apply the load guard to the workers that fit, prefer the longest contiguous prefix,
+   and break ties by reconciled request count and known reserved prefill.
 4. Reserve one attempt, its estimated uncached prompt tokens, and its explicit output budget.
    Each retry releases its old reservation. The response body owns the successful attempt's
    reservation and permit until EOF, error or drop.
@@ -166,7 +167,12 @@ Prefill breaks ties when all tied workers have known local prefill and no excess
 Output caps stay separate because a requested maximum may be much larger than actual generation.
 A single-choice SSE stream releases its prefill charge on the first observed generated text or
 token ID. The outstanding request and output budget remain charged until completion or drop.
-Other response shapes retain the prefill estimate until the attempt ends. See the [worked example](vllm-integration.md).
+Other response shapes retain the prefill estimate until the attempt ends.
+
+When configured, `routing.max_prefill_tokens_per_worker` bounds these outstanding prefill charges
+for each worker in this gateway. An exact fit is admissible. The capacity test, choice and charge
+share one critical section so concurrent requests cannot spend the same capacity.
+[Worked placement example](vllm-integration.md#when-a-warm-worker-has-too-little-prefill-capacity)
 
 ## Next scheduler design
 

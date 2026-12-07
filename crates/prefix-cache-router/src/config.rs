@@ -183,12 +183,15 @@ pub struct RoutingConfig {
     pub policy: RoutingPolicy,
     /// Maximum reconciled request count above the least-loaded candidate.
     pub load_slack: usize,
+    /// Maximum estimated unfinished prefill tokens admitted by this gateway on each worker.
+    pub max_prefill_tokens_per_worker: Option<std::num::NonZeroUsize>,
 }
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
             policy: RoutingPolicy::LoadAware,
             load_slack: 2,
+            max_prefill_tokens_per_worker: None,
         }
     }
 }
@@ -583,6 +586,32 @@ endpoints:
         );
         assert_eq!(config.cache_namespace.block_size, 16);
         assert_eq!(config.endpoints[0].id().as_str(), "qwen-0");
+    }
+
+    #[test]
+    fn prefill_budget_is_optional_and_requires_a_positive_limit() {
+        let parse = |limit| {
+            RouterConfig::parse(&format!(
+                "{CONFIG}\nrouting:\n  max_prefill_tokens_per_worker: {limit}\n"
+            ))
+        };
+        assert!(
+            RouterConfig::parse(CONFIG)
+                .unwrap()
+                .routing
+                .max_prefill_tokens_per_worker
+                .is_none()
+        );
+        assert_eq!(
+            parse(4096)
+                .unwrap()
+                .routing
+                .max_prefill_tokens_per_worker
+                .unwrap()
+                .get(),
+            4096
+        );
+        assert!(parse(0).is_err());
     }
 
     #[test]

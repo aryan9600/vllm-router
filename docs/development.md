@@ -151,10 +151,18 @@ During an open stream, inspect each endpoint's `load` in `/status`. `reconciled_
 the larger of local outstanding attempts and usable engine running plus waiting counts.
 `reserved_prefill_tokens` sums estimates still charged for prefill. Once generated output is
 observed, `decoding_requests` increases and the prefill charge drops. The output budget remains
-in `reserved_output_tokens` until that attempt ends. Read `unknown_prefill_requests` and `unknown_output_requests` alongside them.
+in `reserved_output_tokens` until that attempt ends. Read `unknown_prefill_requests` and
+`unknown_output_requests` alongside them.
 All four token-accounting gauges are also available in Prometheus with a `pcr_` prefix.
 The stream demo prints per-request estimates when the gateway supplies the corresponding headers.
 
 An omitted or ambiguous output cap, beam/best-of requests, batched completion inputs, and budgets
 outside the supported positive 32-bit range leave the output budget unknown. Unsupported prompt
-shapes leave prefill unknown. Both cases still acquire and release a request reservation.
+shapes leave prefill unknown. With the default configuration both cases can be forwarded.
+
+To exercise prefill admission, set a positive `routing.max_prefill_tokens_per_worker` in the YAML
+and restart the gateway. Inspect the effective value under `routing` in `/status`. Send a cold
+string prompt longer than the cap to receive HTTP 503 (`prefill_budget_exhausted`). An unsupported
+prompt shape such as a batched completion returns HTTP 422 (`unknown_prefill`). In both cases,
+`pcr_rejected_total` increases and the worker's selected count stays unchanged on the first
+attempt. An unknown output limit alone does not prevent admission.
