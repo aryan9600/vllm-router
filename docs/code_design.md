@@ -120,6 +120,9 @@ are both missed can remain ambiguous. A lost final publication is not detected u
 sequence arrives. Event age is diagnostic, not a freshness guarantee; healthy idle caches need
 not emit events. Do not equate HTTP health, event synchronization, and telemetry freshness.
 
+The [worker-local recovery design](worker-residency-recovery.md) proposes a snapshot and change
+feed for restoring a gateway after the engine's replay window expires.
+
 ## Implemented engine telemetry
 
 Each worker has one independent scrape task and one retained observation. A single worker's slow
