@@ -1,86 +1,98 @@
 # AtlasKV
 
-A Rust inference gateway evolving into an SLO-aware scheduler for real vLLM replicas.
-The project demonstrates inference request placement, KV-cache residency, streaming lifecycle
-management, and overload handling. The current implementation is a cache- and load-aware gateway;
-it accounts for token work and live engine load. Latency prediction and SLO admission are next.
+AtlasKV is a Rust inference gateway that routes requests across vLLM replicas serving the same
+model. When a coding agent sends the same source file on its next turn, one replica may already
+have most of the prompt in its KV cache. AtlasKV tracks which replica holds that prefix and
+whether it has room to process the rest.
 
-The MVP architecture is one gateway/scheduler process serving one pinned model across two real
-workers. vLLM owns GPU execution, continuous batching, and KV allocation. AtlasKV chooses the
-worker and controls admission. Existing Rust package and binary names remain `prefix-cache-router`
-and `pcr-kv-events`.
+## When does a warm cache win?
 
-## What works today
+Suppose a 2,048-token prompt arrives. Worker B already has its first 1,024 tokens cached.
+Worker A has never seen it. With a prefill budget of 4,096 tokens per worker, the decision looks
+like this. *Prefill* is the work a model does to process input before it generates output.
 
-- Transparent `/v1/completions` and `/v1/chat/completions` forwarding, including SSE streams.
-- Confirmed prefix residency derived from real KV events, with removals, epochs, sequence tracking,
-  bounded replay, and invalidation after detected failures.
-- Cache-aware placement reconciles engine queue and running counts with local outstanding requests.
-  It reserves estimated prefill at dispatch and releases it on observed generation when available.
-  An optional per-worker token budget admits only attempts whose estimated prefill fits.
-  Output budgets stay reserved until the attempt ends.
-- Request-count admission limits, bounded bodies, connect/upload/first-response/stream/total
-  deadlines, pre-commit retries, and bounded gateway shutdown.
-- Independent bounded worker telemetry collection: running/waiting requests, KV utilization,
-  preemptions, freshness and collection errors.
-- Prometheus metrics, `/health`, `/ready`, `/status`, and response headers explaining placement.
-- Real-engine tokenizer parity and cache-hit checks, a streaming demo, and recorded-event tests.
+| Worker | Prefill already reserved | New prefill needed | Total if selected |
+| --- | ---: | ---: | ---: |
+| A · cold | 1,024 | 2,048 | 3,072 |
+| B · warm | 3,584 | 1,024 | 4,608 |
 
-Affinity supports string completions and plain-text chat using the pinned Qwen template.
-By default, tool calls, multimodal messages, batched prompts, adapters and salted requests use
-load-based placement. Enabling the prefill budget rejects unknown prompt lengths with HTTP 422.
-The gateway tracks local GPU blocks in full-attention cache group zero. When a client
-disconnects, the gateway drops the upstream body and releases its reservation. Worker-side metrics
-and logs show whether the engine also stopped generation.
+**A gets the request.** B would save half the prompt work, but taking it would exceed the budget.
+A moment later, another stream on B produces its first token and releases a 2,048-token prefill
+reservation. B now has room for the same prompt and can win on cache affinity while that earlier
+stream is still generating.
 
-Follow a prompt from token IDs to worker selection in the [vLLM integration guide][integration].
-For implementation details, see the [gateway architecture][architecture]. To inspect a live
-request or exercise event recovery, use the [real-engine runbook][runbook]. The [scope audit][audit]
-records the remaining work.
+## How AtlasKV makes that call
 
-[integration]: docs/vllm-integration.md
-[architecture]: docs/code_design.md
-[runbook]: docs/development.md
-[audit]: docs/project_audit.md
+- **Track the cache.** Each worker publishes KV block stores and removals over ZeroMQ. AtlasKV
+  derives prefix keys from those events and from incoming prompts. A match counts only for
+  consecutive blocks from the start of the prompt. A gap in the event stream triggers bounded
+  replay. Cache affinity resumes once the worker's event stream is synchronized.
+- **Choose a worker.** The default `load_aware` policy compares the gateway's outstanding attempts
+  with vLLM's fresh running-plus-waiting count and uses the larger value. Among workers
+  that fit the optional prefill budget and fall within the configured load slack, it prefers the
+  longest confirmed prefix. Selection and reservation share a lock so two simultaneous requests
+  cannot spend the same capacity.
+- **Follow the stream.** vLLM owns GPU execution, continuous batching and KV allocation. AtlasKV
+  forwards the original SSE bytes. On supported single-choice streams, the first generated text
+  or token ID releases prefill. The request slot and output reservation stay held until the
+  attempt ends. A client disconnect drops the upstream body. Retries end at response commitment.
 
-## Build and test
+Both `/v1/completions` and `/v1/chat/completions` support streaming and non-streaming requests.
+Cache affinity covers string prompts and plain-text chat with the pinned Qwen template.
+Other shapes, including tool calls and batched prompts, use load-based routing by default.
+The per-worker prefill budget is opt-in. When enabled, unknown prompt lengths receive HTTP 422
+and requests that exceed every eligible worker's remaining budget receive HTTP 503.
 
-```sh
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-python3 -m unittest discover -s tools -v
-cargo build --release --workspace --locked
-```
+## See a routing decision
 
-There is no mock inference backend. Unit tests exercise protocol/state/ownership invariants;
-transport tests bind loopback sockets. Integration checks require real engines.
-
-## Run
-
-Install a vLLM environment for your hardware, then start two replicas in separate terminals:
+Build the gateway with `cargo build --release --workspace --locked` and install vLLM for your
+hardware. On Apple Silicon, start one replica per terminal. Both share the Metal device.
 
 ```sh
 scripts/run-qwen-metal-replica 8001 6201 7201 qwen-0
 scripts/run-qwen-metal-replica 8002 6202 7202 qwen-1
 ```
 
-For CUDA, use `scripts/run-qwen-cuda-replica` with the same four arguments and a fifth GPU index,
-assigning a separate GPU to each replica. Launchers use `.venv/bin/python` unless `VLLM_PYTHON`
-is set. They pin the Qwen model/tokenizer revision; the Metal launcher's `VLLM_MODEL_PATH` can
-point to downloaded weights. Both Metal replicas share the device for the functional demonstration.
+On CUDA, use `scripts/run-qwen-cuda-replica` with a fifth argument for the GPU index, one GPU
+per replica. Both launchers pin the Qwen model and tokenizer revision and use `.venv/bin/python`
+unless you set `VLLM_PYTHON`. On Metal, `VLLM_MODEL_PATH` can point to local weights.
 
-Set the exact `tokenizer.json` path in `config/router.yaml`, then:
+Set `cache_namespace.tokenizer_path` in `config/router.yaml` to that revision's `tokenizer.json`.
+To try the budget from the example, uncomment `max_prefill_tokens_per_worker: 4096`. Start the
+gateway in a third terminal.
 
 ```sh
 target/release/prefix-cache-router --config config/router.yaml
-python3 tools/real_engine.py stream --prompt 'Explain prefix caching in one paragraph.'
 ```
 
-`routing.policy: load_aware` is the default. `least_outstanding` is available for troubleshooting
-without affinity. `/ready` requires all configured workers to be healthy and compatible, plus
-synchronized event sessions in load-aware mode; the request path can still use healthy workers
-when readiness is false. `/health` reports process liveness only.
+From another terminal, run this command twice to give the second request a prefix it can reuse.
 
-The project no longer includes policy sweeps or comparative reporting. Existing local run data
-under ignored `bench/results/` is preserved. Success for the MVP is a working, understandable
-system with observable placement, admission, cancellation, and recovery behavior.
+```sh
+python3 tools/real_engine.py stream \
+  --prompt 'A coding agent sends the same source file to a language model on every turn.
+Explain what the GPU can reuse when only the question at the end of the prompt changes.'
+```
+
+Alongside the generated text, the demo prints the selected endpoint, the matched prefix length
+and the estimated prefill tokens. After a worker publishes its cache events, look for
+`"route": "cache_affinity"` in the next decision. The integration check also verifies actual reuse
+against vLLM's usage or cache-hit counters. [Real-engine runbook](docs/development.md)
+
+## Inspect and test
+
+- `/status` shows per-worker reservations, cache state and the latest engine scrape. `/metrics`
+  exposes Prometheus counters and gauges.
+- `/health` reports gateway liveness. `/ready` requires all configured workers to be healthy and
+  compatible, plus synchronized event streams in load-aware mode. Individual requests can still
+  use a healthy subset.
+
+```sh
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python3 -m unittest discover -s tools -v
+```
+
+The test suite exercises stream cleanup, concurrent admission and recovery using captured vLLM
+event frames and loopback transport tests. For a walkthrough from prompt tokens to worker
+selection, read the [vLLM integration guide](docs/vllm-integration.md). For the Rust request path
+and planned SLO-aware scheduling work, see the [architecture](docs/code_design.md).
