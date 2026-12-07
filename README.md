@@ -26,14 +26,19 @@ and `pcr-kv-events`.
 
 Affinity supports string completions and plain-text chat using the pinned Qwen template.
 Tool calls, multimodal messages, batched prompts, adapters and salted requests use load-based
-placement. Cache support is limited
-to local GPU, full-attention group zero without adapters. Dropping the upstream stream releases gateway resources;
-engine-side cancellation must be verified separately.
+placement. The gateway tracks local GPU blocks in full-attention cache group zero. When a client
+disconnects, the gateway drops the upstream body and releases its reservation. Worker-side metrics
+and logs show whether the engine also stopped generation.
 
-Start with [how AtlasKV integrates with vLLM](docs/vllm-integration.md) for a worked example of tokenization, cache events, and replica selection.
+Follow a prompt from token IDs to worker selection in the [vLLM integration guide][integration].
+For implementation details, see the [gateway architecture][architecture]. To inspect a live
+request or exercise event recovery, use the [real-engine runbook][runbook]. The [scope audit][audit]
+records the remaining work.
 
-Read [the architecture](docs/code_design.md), [the scope audit and remaining work](docs/project_audit.md),
-and [the real-engine runbook](docs/development.md).
+[integration]: docs/vllm-integration.md
+[architecture]: docs/code_design.md
+[runbook]: docs/development.md
+[audit]: docs/project_audit.md
 
 ## Build and test
 
@@ -59,7 +64,7 @@ scripts/run-qwen-metal-replica 8002 6202 7202 qwen-1
 For CUDA, use `scripts/run-qwen-cuda-replica` with the same four arguments and a fifth GPU index,
 assigning a separate GPU to each replica. Launchers use `.venv/bin/python` unless `VLLM_PYTHON`
 is set. They pin the Qwen model/tokenizer revision; the Metal launcher's `VLLM_MODEL_PATH` can
-point to downloaded weights. Two Metal replicas share the device and suffice for functional demonstrations.
+point to downloaded weights. Both Metal replicas share the device for the functional demonstration.
 
 Set the exact `tokenizer.json` path in `config/router.yaml`, then:
 

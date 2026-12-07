@@ -1,7 +1,7 @@
 //! Request canonicalization for cache-aware completion routing.
 //!
-//! [`CompletionCanonicalizer`] loads the engine tokenizer once, extracts a string completion
-//! prompt without changing the forwarded body, and derives keys for its complete cache blocks.
+//! [`CompletionCanonicalizer`] encodes a string prompt or renders a supported Qwen chat.
+//! The resulting token count includes the trailing partial block. Keys cover complete blocks.
 
 mod chat;
 pub use chat::{supports_qwen_chat, tokenize_qwen_chat};
@@ -45,6 +45,7 @@ struct CompletionRoutingInput {
 pub(crate) struct CompletionCanonicalizer {
     /// Tokenizer loaded from the configured engine artifact.
     tokenizer: Tokenizer,
+    /// Captured at startup by comparing the template beside the tokenizer with the pinned digest.
     pub(crate) chat_enabled: bool,
     /// Router-key derivation for the configured cache namespace.
     keys: RouterKeyDeriver,

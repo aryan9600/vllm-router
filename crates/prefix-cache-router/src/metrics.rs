@@ -27,6 +27,8 @@ pub(crate) struct Histogram {
     sum_us: AtomicU64,
 }
 impl Histogram {
+    /// Records microseconds in each bucket whose upper bound includes this duration. Buckets
+    /// are cumulative, and the count also includes observations above the largest finite bound.
     pub(crate) fn observe(&self, elapsed: Duration) {
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         self.count.fetch_add(1, Ordering::Relaxed);
@@ -78,12 +80,15 @@ pub struct RouterMetrics {
     pub(crate) event_batches: AtomicU64,
     pub(crate) event_bytes: AtomicU64,
     pub(crate) event_gaps: AtomicU64,
+    /// Sequence positions missing when a live gap was detected. Replay can still recover them.
     pub(crate) events_dropped: AtomicU64,
     pub(crate) replay_requests: AtomicU64,
     pub(crate) replay_failures: AtomicU64,
     pub(crate) event_reconnects: AtomicU64,
     pub(crate) tokenize: Histogram,
     pub(crate) index_walk: Histogram,
+    /// Elapsed time from handler entry to an accepted upstream frame or an empty response.
+    /// Includes preparation and any preceding failed attempts.
     pub(crate) first_byte: Histogram,
 }
 

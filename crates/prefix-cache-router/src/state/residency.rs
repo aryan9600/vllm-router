@@ -50,7 +50,9 @@ struct ConfirmedEndpointEntry {
 /// Mutable maps updated as one atomic event-consumer state.
 #[derive(Default)]
 struct ConfirmedResidencyState {
+    /// Workers whose reported block width differs from the configured width in this epoch.
     incompatible: HashSet<EndpointId>,
+    /// Per-worker counts of block-size mismatches and stores with an unknown parent, respectively.
     diagnostics: HashMap<EndpointId, (u64, u64)>,
     /// Current event epoch for each endpoint.
     active_epochs: HashMap<EndpointId, u64>,
@@ -141,6 +143,8 @@ impl ConfirmedResidencyIndex {
             stored.lora_id,
             stored.lora_name.as_deref(),
         );
+        // An incremental store names its predecessor by engine hash. Resolve it on this worker
+        // and epoch so the first new key extends the same chain as the request-side keys.
         let mut parent = match stored.parent_hash {
             Some(parent_hash) => {
                 let identity = EngineBlockId {
@@ -264,10 +268,12 @@ impl ConfirmedResidencyIndex {
         self.block_size as usize
     }
 
+    /// A width mismatch excludes this worker from placement until a new event epoch starts.
     pub(crate) fn compatible(&self, endpoint: &EndpointId) -> bool {
         !self.lock().incompatible.contains(endpoint)
     }
 
+    /// Counts distinct keys currently mapped on this worker. Event age starts at local receipt.
     pub(crate) fn status(&self, endpoint: &EndpointId) -> serde_json::Value {
         let state = self.lock();
         let (mismatches, parents) = state.diagnostics.get(endpoint).copied().unwrap_or_default();
@@ -341,6 +347,7 @@ impl EventConsumer for ConfirmedResidencyIndex {
         state.active_epochs.insert(endpoint.clone(), epoch);
     }
 
+    /// A delayed disconnect may clear only the generation that owned the failed session.
     fn invalidate(&self, endpoint: &EndpointId, epoch: u64) {
         let mut state = self.lock();
         if state.active_epochs.get(endpoint) == Some(&epoch) {

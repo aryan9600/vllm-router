@@ -122,8 +122,8 @@ workflow.
 
 `/status` includes a `telemetry` object for each endpoint with a sample, scrape age, last error,
 scrape/failure counts and `usable`. Default collection settings are a 1-second interval, 500-ms
-whole-scrape timeout, 3-second stale threshold, and 4-MiB body limit; configure them under `telemetry`
-in YAML. An engine with a large metrics response or slow collection may need different bounds.
+whole-scrape timeout, 3-second stale threshold, and 4-MiB body limit. The YAML `telemetry` section
+controls all four settings. Increase the body limit if the worker's metrics response exceeds it.
 
 Prometheus exports `pcr_telemetry_usable`, `pcr_telemetry_age_seconds`,
 `pcr_telemetry_scrapes_total`, and `pcr_telemetry_scrape_failures_total` per endpoint. Complete,
@@ -131,6 +131,12 @@ fresh observations additionally export `pcr_engine_running_requests`, `pcr_engin
 `pcr_engine_kv_cache_usage`, and `pcr_engine_preemptions_total`. Missing/stale engine samples are
 omitted. Check usability when graphing engine data; the last sample remains visible in JSON for
 troubleshooting. Preemptions can reset and KV usage is in [0, 1].
+
+For example, a worker can report `state: error` alongside a sample showing four running requests.
+Check `last_error` for the latest scrape outcome and `age_seconds` for the age of the retained
+sample. Load-aware routing uses the gateway's local outstanding count for that worker until a
+fresh, complete sample arrives. A fresh sample with zero running and zero waiting requests gives
+an actual observed engine count of zero.
 
 To demonstrate collection, inspect status before, during and after a long real generation. Stop
 one worker and observe that its telemetry becomes unusable while the other continues to refresh.

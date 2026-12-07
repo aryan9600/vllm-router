@@ -199,7 +199,8 @@ struct StoredEventFields {
     locality: Option<String>,
 }
 
-/// Validates stored-block field relationships and builds the domain event.
+/// Pairs each announced engine hash with its slice of the flat token array and its extra key.
+/// Validate the lengths before zipping so a short field cannot silently discard a block.
 fn convert_stored_event(fields: StoredEventFields) -> Result<CacheEvent, EventValidationError> {
     if fields.block_hashes.is_empty() {
         return Err(EventValidationError::EmptyStoredEvent);

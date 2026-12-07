@@ -52,6 +52,8 @@ impl SequenceTracker {
         SequenceAction::Gap { expected }
     }
 
+    /// Replay may deliver sequence zero while the same live frame waits on the subscriber.
+    /// Its payload digest identifies that duplicate when the subscriber later drains its queue.
     pub(super) fn classify_frame(&self, sequence: u64, payload: &[u8]) -> SequenceAction {
         if sequence == 0 && self.zero_payload == Some(blake3::hash(payload)) {
             SequenceAction::Duplicate

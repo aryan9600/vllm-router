@@ -15,6 +15,8 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::metrics::RouterMetrics;
 use crate::routing::Reservation;
 
+/// Keeps the admission slot alive for one client request. An unfinished guard counts as a
+/// cancellation when dropped. Explicit completion records the outcome before drop runs.
 pub(crate) struct RequestGuard {
     _permit: Arc<OwnedSemaphorePermit>,
     metrics: Arc<RouterMetrics>,
@@ -48,6 +50,8 @@ impl Drop for RequestGuard {
     }
 }
 
+/// Forwards the frame already read by the proxy, then polls the upstream body on downstream demand.
+/// Dropping the body also drops the upstream stream, its worker reservation, and the request guard.
 pub(crate) struct CommittedBody<B> {
     first: Option<Frame<Bytes>>,
     remaining: B,
@@ -85,6 +89,8 @@ impl<B> CommittedBody<B> {
             metrics,
         }
     }
+    // Release the worker charge and the request guard as soon as the terminal outcome is known.
+    // The HTTP server may keep the body object alive after its last poll.
     fn finish(&mut self, success: bool) {
         self.done = true;
         self.reservation.take();
@@ -133,6 +139,7 @@ where
                 Poll::Ready(Some(Err(std::io::Error::other(error))))
             }
             Poll::Ready(Some(Ok(frame))) => {
+                // Each forwarded frame renews the idle window within the original request deadline.
                 this.timer
                     .as_mut()
                     .reset(this.deadline.min(Instant::now() + this.idle));

@@ -352,6 +352,7 @@ impl EndpointRegistry {
         epoch
     }
 
+    /// Lets an idle subscriber detect a health transition even when no cache events arrive.
     pub(crate) async fn event_session_current(&self, index: usize, epoch: u64) -> bool {
         let runtime = self.runtime[index].lock().await;
         runtime.event_epoch == epoch && runtime.health != HealthState::Unhealthy
@@ -370,6 +371,8 @@ impl EndpointRegistry {
 
     /// Rebuilds the request view from all current HTTP-healthy endpoint states.
     async fn publish_snapshot(&self) {
+        // Serialize both collection and publication. Otherwise a slower caller could finish last
+        // and replace a newer view with endpoint states it read before the health transition.
         let _publication = self.publication.lock().await;
         let mut healthy = Vec::new();
         for (endpoint, runtime) in self.endpoints.iter().zip(&self.runtime) {

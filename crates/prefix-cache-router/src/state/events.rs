@@ -343,7 +343,8 @@ fn validate_replay_sequence(
     }
 }
 
-/// Confirms that replay reached the sequence held from the live stream.
+/// Checks that replay filled every position before the held live frame. If the next expected
+/// number equals the target, the caller can supply that frame from the live socket.
 fn validate_replay_completion(
     tracker: &SequenceTracker,
     target: Option<u64>,
@@ -370,6 +371,7 @@ fn apply_frame(
     consumer: &dyn EventConsumer,
     metrics: &RouterMetrics,
 ) -> Result<(), IngestionError> {
+    // The SUB socket subscribes by prefix. Only an exact topic belongs to this worker's stream.
     if frame.topic.as_ref() != endpoint.event_topic().as_bytes() {
         return Err(IngestionError::Topic);
     }

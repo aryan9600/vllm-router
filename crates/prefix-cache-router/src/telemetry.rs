@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::TelemetryConfig;
 use crate::endpoint::{Endpoint, EndpointRegistry};
 
+/// Values from one scrape for the configured model. Absent series remain individually unknown.
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct EngineLoad {
     running_requests: Option<f64>,
@@ -46,6 +47,8 @@ struct WorkerState {
     failures: u64,
 }
 impl WorkerState {
+    /// Dates a successful sample from the start of its scrape. A failed scrape preserves the
+    /// previous sample for diagnostics and makes it ineligible for scheduling immediately.
     fn record(&mut self, result: Result<EngineLoad, &'static str>, started: Instant, unix: f64) {
         self.scrapes += 1;
         match result {
@@ -101,6 +104,8 @@ impl WorkerState {
     }
 }
 
+/// One slot per endpoint in configuration order. Readers check age against the monotonic clock
+/// on every lookup, so an observation can expire between scrapes.
 pub(crate) struct TelemetryStore {
     workers: Vec<Mutex<WorkerState>>,
     stale_after: Duration,
@@ -128,6 +133,7 @@ impl TelemetryStore {
     }
 }
 
+/// Owns one polling task per endpoint. Cancellation interrupts both the interval and an active GET.
 pub(crate) struct TelemetryCollector {
     cancellation: CancellationToken,
     tasks: JoinSet<()>,
@@ -174,6 +180,7 @@ async fn collect(
     connector.set_connect_timeout(Some(config.timeout));
     let client = Client::builder(TokioExecutor::new()).build(connector);
     let mut ticker = interval(config.interval);
+    // Skip missed ticks so a slow worker does not receive a burst of catch-up scrapes.
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {

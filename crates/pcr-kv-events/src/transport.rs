@@ -168,6 +168,8 @@ impl ReplayClient {
         if !frames[0].is_empty() {
             return Err(TransportError::ReplayDelimiter);
         }
+        // The replay service puts its signed end marker in the same slot as an event sequence.
+        // Recognize it before the publication decoder interprets those bytes as an unsigned ID.
         if frames[2].as_ref() == REPLAY_END_SEQUENCE {
             return Ok(ReplayItem::End);
         }
@@ -456,6 +458,8 @@ async fn run_replay(
         };
         let start = u64::from_be_bytes(start_bytes);
         let client = frames[0].clone();
+        // Snapshot retained history for this reply. Later publications can enter the buffer
+        // while this client is still receiving the snapshot over the socket.
         let events = state.buffer.read().await.clone();
         for event in events.iter().filter(|event| event.sequence >= start) {
             socket

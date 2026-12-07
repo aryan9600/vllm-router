@@ -30,6 +30,7 @@ def main():
     try:
         while True:
             frames = subscriber.recv_multipart()
+            # Count arrivals at the relay. A worker can start this subscription mid-sequence.
             count += 1
             dropped = args.drop_every > 0 and count % args.drop_every == 0
             if not dropped:

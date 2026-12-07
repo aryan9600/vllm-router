@@ -33,6 +33,7 @@ use crate::telemetry::TelemetryStore;
 
 type UpstreamClient = Client<HttpConnector, Full<Bytes>>;
 
+/// Shared dependencies for both completion routes. All requests use the same admission pool.
 pub(crate) struct ProxyState {
     registry: Arc<EndpointRegistry>,
     residency: Arc<ConfirmedResidencyIndex>,
@@ -48,6 +49,7 @@ pub(crate) struct ProxyState {
     metrics: Arc<RouterMetrics>,
     admission: Arc<Semaphore>,
 }
+
 impl ProxyState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -82,6 +84,7 @@ impl ProxyState {
         })
     }
 
+    /// Copies usable worker counts for this attempt. Missing entries leave only local load.
     fn engine_request_counts(&self) -> HashMap<crate::EndpointId, usize> {
         if self.routing.policy == RoutingPolicy::LeastOutstanding {
             return HashMap::new();
@@ -98,6 +101,8 @@ impl ProxyState {
             .collect()
     }
 
+    /// Readiness covers every configured worker. Load-aware routing also requires each event
+    /// session to be synchronized. Individual requests can still use a healthy subset.
     pub(crate) fn ready(&self) -> bool {
         let snapshot = self.registry.snapshot();
         let needs_events = self.routing.policy == RoutingPolicy::LoadAware;
@@ -108,6 +113,8 @@ impl ProxyState {
             })
     }
 
+    /// Joins health, cache, reservation, and scrape observations for each configured endpoint.
+    /// The collectors can advance between reads, so the response is a diagnostic snapshot.
     pub(crate) async fn status(&self) -> Value {
         let mut endpoints = self.registry.status().await;
         for (index, (endpoint, item)) in self
@@ -211,6 +218,8 @@ impl ProxyState {
     }
 }
 
+/// Holds one admission permit across all attempts. Each iteration takes a new worker reservation.
+/// Once an upstream response is committed, its body takes ownership of both lifetimes.
 pub(crate) async fn forward(
     State(state): State<Arc<ProxyState>>,
     request: Request,
@@ -315,6 +324,8 @@ pub(crate) async fn forward(
     status_response(last_status)
 }
 
+/// Sends the buffered upload and waits for a nonempty data frame, trailers, or end of body.
+/// Returning the first frame separately lets the caller commit and still forward that frame once.
 async fn send_attempt(
     state: &ProxyState,
     endpoint: &Endpoint,
@@ -367,6 +378,8 @@ fn status_response(status: StatusCode) -> Response<Body> {
         .expect("valid response")
 }
 
+/// Buffers the original upload once for forwarding. Parsing and tokenization read those bytes
+/// to derive scheduling inputs. Unsupported prompt shapes yield an unknown prefill estimate.
 async fn prepare(
     state: &Arc<ProxyState>,
     request: Request,
@@ -409,6 +422,7 @@ async fn prepare(
     let prompt = {
         let tokenizer_state = Arc::clone(state);
         let tokenizer_body = body.clone();
+        // A blocking encode can outlive the HTTP deadline. Keep its admission slot until it exits.
         let tokenizer_permit = Arc::clone(permit);
         let task = tokio::task::spawn_blocking(move || {
             let _permit = tokenizer_permit;
@@ -444,6 +458,8 @@ async fn prepare(
     ))
 }
 
+/// Reports estimates for the attempt that supplied the response. Remove optional upstream values
+/// first so an unknown estimate is represented by an absent header.
 fn route_headers(
     headers: &mut http::HeaderMap,
     endpoint: &Endpoint,

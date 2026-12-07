@@ -1,4 +1,5 @@
-//! Batch tokenizer parity helper: completion JSONL on stdin, token IDs JSONL on stdout.
+//! Reads one completion or chat request per input line and writes one JSON result in input order.
+//! A null token list identifies a request for which the gateway would skip prefix matching.
 use clap::Parser;
 use prefix_cache_router::{supports_qwen_chat, tokenize_completion, tokenize_qwen_chat};
 use std::io::{self, BufRead};

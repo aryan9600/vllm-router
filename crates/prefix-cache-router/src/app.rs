@@ -53,7 +53,7 @@ pub enum RouterServerError {
 
 /// A running router server.
 ///
-/// It owns the proxy listener, health checker, and cache-event state plane.
+/// Owns the HTTP server task and the worker health, telemetry, and cache-event tasks.
 pub struct RouterServer {
     /// Address selected by the HTTP listener.
     address: SocketAddr,
@@ -70,11 +70,11 @@ pub struct RouterServer {
 }
 
 impl RouterServer {
-    /// Starts endpoint health, cache-event ingestion, and the proxy listener.
+    /// Binds the listener, loads the tokenizer, starts the worker collectors, and serves requests.
     ///
     /// # Errors
     ///
-    /// Returns [`RouterServerError`] if the listener cannot bind.
+    /// Returns [`RouterServerError`] for listener setup, tokenizer loading, or manifest I/O errors.
     pub async fn start(config: RouterConfig) -> Result<Self, RouterServerError> {
         let listener = TcpListener::bind(config.listen).await?;
         let address = listener.local_addr()?;
@@ -162,7 +162,8 @@ impl RouterServer {
         self.address
     }
 
-    /// Stops cache-event ingestion, health checks, and the HTTP listener.
+    /// Signals HTTP shutdown and joins the telemetry, cache-event, and health tasks. Then waits
+    /// up to the configured shutdown timeout for the HTTP server task before aborting it.
     ///
     /// # Errors
     ///
@@ -182,7 +183,7 @@ impl RouterServer {
     }
 }
 
-/// Reports that the router HTTP process is ready.
+/// Process liveness probe. Answering this route requires only a running HTTP server.
 async fn router_health() -> StatusCode {
     StatusCode::OK
 }
@@ -195,6 +196,7 @@ async fn router_metrics(State(state): State<Arc<ProxyState>>) -> Response<Body> 
         .expect("valid router metrics response")
 }
 
+/// Returns 503 until the configured workers meet the active policy's readiness conditions.
 async fn router_ready(State(state): State<Arc<ProxyState>>) -> StatusCode {
     if state.ready() {
         StatusCode::OK

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use super::EngineLoad;
 
+/// Extracts four recognized series for the requested model. A missing series leaves an empty
+/// field. Duplicate series or conflicting engine labels make the entire scrape ambiguous.
 pub(super) fn parse(text: &str, model: &str) -> Result<EngineLoad, &'static str> {
     let mut load = EngineLoad::default();
     let mut engine = None;
@@ -57,7 +59,8 @@ pub(super) fn parse(text: &str, model: &str) -> Result<EngineLoad, &'static str>
     Ok(load)
 }
 
-/// Parse only selected metric labels, including Prometheus escaping and whitespace in values.
+/// Reads a label set from the opening brace and returns the suffix containing the sample value.
+/// Delimiters inside a quoted label belong to the value. Duplicate label names are invalid.
 fn labels(input: &str) -> Result<(BTreeMap<String, String>, &str), &'static str> {
     let mut rest = input.strip_prefix('{').ok_or("missing_labels")?;
     let mut result = BTreeMap::new();

@@ -15,6 +15,8 @@ use crate::endpoint::{EndpointId, EndpointSnapshot, EndpointView};
 use crate::metrics::RouterMetrics;
 use crate::state::ConfirmedResidencyIndex;
 
+/// Local attempts charged to one worker. Token totals include only known estimates.
+/// The unknown counters track how many active attempts are missing each estimate.
 #[derive(Default)]
 struct Load {
     outstanding: usize,
@@ -24,6 +26,7 @@ struct Load {
     unknown_prefill: usize,
     unknown_output: usize,
 }
+
 #[derive(Default)]
 struct SchedulingState {
     cursor: usize,
@@ -36,6 +39,7 @@ pub(crate) struct Reservation {
     endpoint: EndpointId,
     pub(crate) work: AttemptWork,
 }
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self
@@ -54,6 +58,7 @@ impl Drop for Reservation {
     }
 }
 
+/// The worker chosen for one attempt and the reservation charged before returning to the proxy.
 pub(crate) struct Selection {
     pub(crate) endpoint: EndpointView,
     pub(crate) reservation: Reservation,
@@ -61,12 +66,14 @@ pub(crate) struct Selection {
     pub(crate) reason: &'static str,
 }
 
+/// Chooses a worker for each upstream attempt and accounts for its outstanding work.
 pub(crate) struct Scheduler {
     config: RoutingConfig,
     residency: Arc<ConfirmedResidencyIndex>,
     state: Arc<Mutex<SchedulingState>>,
     metrics: Arc<RouterMetrics>,
 }
+
 impl Scheduler {
     pub(crate) fn new(
         config: RoutingConfig,
@@ -81,12 +88,14 @@ impl Scheduler {
         }
     }
 
-    /// Exclusion applies to already-attempted endpoints. Selection and reservation share one lock.
+    /// Returns a reserved worker from the healthy snapshot, or `None` when none are eligible.
+    /// Retries supply the IDs already tried. Holding the scheduling lock through the increment
+    /// lets the next selector see this attempt even before the worker receives the request.
     pub(crate) fn select(
         &self,
         snapshot: &EndpointSnapshot,
         request: &RequestWork,
-        engine: &HashMap<EndpointId, usize>,
+        request_counts: &HashMap<EndpointId, usize>,
         excluded: &[EndpointId],
     ) -> Option<Selection> {
         let mut candidates: Vec<_> = snapshot
@@ -106,13 +115,15 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = candidates.len();
+        // The filters retain candidate order. Rotation decides ties that survive every comparison.
         candidates.rotate_left(state.cursor % count);
         state.cursor = state.cursor.wrapping_add(1);
         let pressure = |e: &EndpointView| {
             let id = e.endpoint().id();
             let local = state.loads.get(id).map_or(0, |load| load.outstanding);
             if self.config.policy == RoutingPolicy::LoadAware {
-                local.max(engine.get(id).copied().unwrap_or(0))
+                // A dispatched request can appear in both counts by the time the scrape arrives.
+                local.max(request_counts.get(id).copied().unwrap_or(0))
             } else {
                 local
             }
@@ -142,7 +153,8 @@ impl Scheduler {
         }
         let minimum = candidates.iter().map(&pressure).min()?;
         candidates.retain(|e| pressure(e) == minimum);
-        // Only compare token totals if every tied worker has complete local prefill accounting.
+        // An unknown prompt or an engine count above the local count leaves some prefill
+        // unaccounted for. Comparing those totals could favor the least understood worker.
         let compare_prefill = self.config.policy == RoutingPolicy::LoadAware
             && candidates.iter().all(|e| {
                 let load = state.loads.get(e.endpoint().id());

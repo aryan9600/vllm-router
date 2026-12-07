@@ -128,7 +128,10 @@ default. AtlasKV tokenizes the resulting string once, then derives the same bloc
 completion. The worker receives the original messages. Tools, multimodal content, continuation
 and template overrides use load-based placement. See [chat rendering][chat].
 
-The gateway checks the template beside `tokenizer.json` at startup. Look for
+The gateway reads `chat_template.jinja` beside `tokenizer.json` at startup. If the file is absent,
+it reads the template string embedded in `tokenizer_config.json`. It compares the SHA-256 digest
+of those bytes with the template its renderer implements. A mismatch disables chat prefix matching
+for that gateway process. String completion prompts still use the configured tokenizer. Look for
 `manifest.qwen_chat_affinity` in `/status`. Use the same default template on the replicas and the
 gateway. The real-engine check compares chat token IDs with each replica and checks cache reuse
 through the chat endpoint.
@@ -178,8 +181,20 @@ Event reply    [empty, topic, sequence, MessagePack batch]
 End of replay  [empty, empty, signed -1 as eight FF bytes, empty]
 ```
 
-The end marker closes the replay response. During gap recovery the router also verifies that the
-returned sequences reach the missing range before it trusts the worker's cache state again.
+The end marker closes one replay response. Suppose the last applied sequence was 10 and the
+subscriber receives 13. It holds 13 and asks for replay starting at 11. The table shows three
+possible replies.
+
+| Replay frames before the end marker | What the gateway does with live frame 13 |
+| --- | --- |
+| 11, 12 | Applies the held frame as the next event and resumes prefix matching. |
+| 11, 12, 13 | Discards the held copy because replay already applied 13. |
+| 11 only | Ends the session because 12 is still missing and clears its residency. |
+
+On initial subscription there is no held frame. The request starts at zero, but the first retained
+sequence can be higher if the publisher has trimmed its buffer. That first sequence establishes
+the starting point for continuity checks. Older blocks become visible only if the gateway later
+receives enough information to derive their keys.
 
 ## Why a block has two identities
 

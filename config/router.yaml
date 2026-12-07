@@ -3,15 +3,18 @@ served_model: Qwen/Qwen2.5-0.5B-Instruct
 
 routing:
   policy: load_aware
+  # A worker may exceed the lowest request count by this much and still compete on prefix length.
   load_slack: 2
 
 limits:
   max_body_bytes: 4194304
+  # One slot per admitted request, held across retries and through the response stream.
   max_in_flight: 256
   connect_timeout: 3s
   request_body_timeout: 10s
   first_response_timeout: 120s
   stream_idle_timeout: 30s
+  # Total budget shared by upload, tokenization, upstream attempts, and response streaming.
   request_timeout: 300s
   shutdown_timeout: 10s
 
@@ -23,10 +26,12 @@ health:
 telemetry:
   interval: 1s
   timeout: 500ms
+  # Age starts at scrape time. An expired sample leaves only the local request count for routing.
   stale_after: 3s
   max_body_bytes: 4194304
 
 retry:
+  # Includes the initial attempt. Each retry must use a different worker.
   max_attempts: 2
   statuses: [502, 503, 504]
 
@@ -35,6 +40,7 @@ state:
   replay_max_events: 4096
   reconnect_delay: 250ms
 
+# Both workers must use these revisions and block width for a prefix key to mean the same thing.
 cache_namespace:
   model_revision: 7ae557604adf67be50417f59c2c2f167def9a775
   tokenizer_revision: 7ae557604adf67be50417f59c2c2f167def9a775

@@ -53,6 +53,7 @@ def wait_ready(gateway, seconds=60):
 
 
 def wait_idle(gateway, seconds=180):
+    """Wait for this gateway to release all reservations before requesting a worker cache reset."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         status = fetch(gateway, '/status', timeout=2)
@@ -83,6 +84,7 @@ def reset_replicas(replicas, model, flush_prompt='x'):
 
 
 def wait_clear(gateway, before, seconds=30):
+    """Require an empty index and a changed sequence or epoch on every worker since the reset."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         status = fetch(gateway, '/status')
@@ -104,6 +106,7 @@ def prompt_cases(block_size):
 
 
 def check_chat(args, status, block_size):
+    """Compare rendered token IDs, then warm one replica and check the repeated chat's placement."""
     history = [{'role': 'system', 'content': 'Keep replies short.'},
                {'role': 'user', 'content': '  café 🦀\n' * 12},
                {'role': 'assistant', 'content': 'Understood.'},
@@ -231,11 +234,13 @@ def check(args):
 
 
 def prefix_hits(metrics):
+    """Sum prefix-hit series on the queried replica. A missing counter yields no observation."""
     values = [float(m.group(1)) for m in re.finditer(r'^vllm:prefix_cache_hits_total(?:\{[^}]*\})?\s+([0-9.eE+\-]+)', metrics, re.M)]
     return sum(values) if values else None
 
 
 def generated_choice(chunk):
+    """Count the first chunk with generated text or token IDs toward client-observed TTFT."""
     return any(c.get('text') or c.get('token_ids') or (c.get('delta') or {}).get('content')
                for c in chunk.get('choices', []))
 

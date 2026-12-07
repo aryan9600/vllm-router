@@ -36,33 +36,43 @@ be modules in the existing gateway crate first, not new services or crates witho
 
 ## Code map
 
-| Location | Responsibility |
+Gateway paths are relative to `crates/prefix-cache-router/src/`. KV event paths are relative to
+`crates/pcr-kv-events/src/`.
+
+| Gateway module | Responsibility |
 | --- | --- |
-| `crates/prefix-cache-router/src/main.rs`, `app.rs` | Configuration, server assembly, routes, background task lifecycle, shutdown |
-| `config.rs` | Strict YAML parsing, limits, endpoints, retry settings, model/cache namespace |
-| `canonicalize.rs`, `bin/pcr-tokenize.rs` | Shared completion tokenization, unsupported-shape fallback, chained request keys; parity CLI |
-| `proxy/mod.rs` | Admission permit, bounded upload, validation, upstream attempts, response commitment |
-| `proxy/body.rs` | Transparent response body, deadlines, request/reservation lifetime through EOF/error/drop |
-| `routing/mod.rs` | Eligible candidates, load guard, confirmed-prefix scoring, atomic local reservation |
-| `endpoint/mod.rs`, `endpoint/health.rs` | Worker registry, immutable snapshots, health probes, event state and epochs |
-| `state/key.rs`, `state/residency.rs` | Namespaced chained block keys, engine-hash mappings, per-worker copies, prefix lookup |
-| `state/events.rs`, `state/sequence.rs` | Event sessions, sequence validation, bounded gap replay, restart/failure invalidation |
-| `telemetry.rs`, `telemetry/parse.rs` | Independent bounded scrapes, exact V1 metric parsing, per-worker observations and freshness |
-| `metrics.rs` | Gateway request, routing, event, and timing metrics |
-| `crates/pcr-kv-events/src/wire.rs`, `codec.rs`, `event.rs` | Version-sensitive MessagePack shapes, validation, typed events |
-| `pcr-kv-events/src/transport.rs` | ZMQ subscription/replay; bounded publisher for corpus/protocol tools |
-| `pcr-kv-events/src/corpus.rs`, `bin/pcr-event-tool.rs` | Capture, inspect, and replay recorded real event frames |
-| `tools/` | Real-engine integration check, streaming client, actual-event drop relay |
-| `corpus/`, Rust tests | Recorded engine compatibility data and state/lifecycle regression tests |
-| `scripts/`, `config/` | Real Metal/CUDA worker launchers and gateway configuration |
+| `app.rs`, `main.rs` | Assemble the server and stop its background tasks on shutdown. |
+| `config.rs` | Validate the model, namespace, endpoint addresses, timeouts, and limits. |
+| `canonicalize.rs`, `canonicalize/chat.rs` | Encode prompts and render supported Qwen chats. |
+| `bin/pcr-tokenize.rs` | Expose the gateway's token IDs for parity checks against each worker. |
+| `proxy/mod.rs` | Admit requests, bound uploads, and retry eligible upstream attempts. |
+| `proxy/body.rs` | Forward committed frames and release reservations on stream termination. |
+| `routing/mod.rs` | Filter workers by load, compare prefixes, and reserve the chosen worker. |
+| `routing/work.rs` | Derive output caps and estimate per-attempt prefill in tokens. |
+| `endpoint/mod.rs`, `endpoint/health.rs` | Publish healthy workers and their event epochs. |
+| `state/key.rs`, `state/residency.rs` | Derive prefix keys and track their copies on each worker. |
+| `state/events.rs`, `state/sequence.rs` | Check event order and recover gaps over replay. |
+| `telemetry.rs`, `telemetry/parse.rs` | Scrape engine metrics and expire worker load samples. |
+| `metrics.rs` | Count request and event outcomes and record gateway timing histograms. |
+
+| KV event crate module | Responsibility |
+| --- | --- |
+| `wire.rs`, `codec.rs`, `event.rs` | Decode MessagePack batches into validated cache events. |
+| `transport.rs` | Receive live and replay frames. Publish retained frames for corpus tools. |
+| `corpus.rs`, `bin/pcr-event-tool.rs` | Capture, inspect, and replay recorded publications. |
+
+The worker launchers live under `scripts/` and the example gateway configuration under `config/`.
+The integration tools in `tools/` exercise real engines. The protocol tests under
+`crates/pcr-kv-events/tests/` also decode frames checked into `corpus/`.
 
 ## Current request path
 
 1. Acquire a bounded admission permit, or return 503 immediately. This is a hard resource cap,
    not an SLO feasibility decision. Bound upload bytes/time and validate the requested model.
-2. Retain original request bytes for forwarding/retry. Inspect JSON separately. Supported string
-   completion prompts are tokenized on a blocking worker that retains the admission permit even
-   if the HTTP handler is cancelled. Unsupported affinity shapes still proxy normally.
+2. Buffer the original request bytes for forwarding and retry. A blocking worker tokenizes string
+   completion prompts or renders and tokenizes supported Qwen chat messages. It holds a reference
+   to the admission permit until encoding finishes, even if the HTTP handler times out. An unknown
+   prompt shape can still be forwarded with an unknown prefill estimate.
 3. Select healthy, compatible workers excluding those already attempted. Under one scheduling
    mutex, apply the load guard, score contiguous prefixes, and choose among ties by reconciled
    request count and known reserved prefill. The load-only troubleshooting policy uses local counts.
@@ -73,11 +83,19 @@ be modules in the existing gateway crate first, not new services or crates witho
    deadlines. Retry configured failures only before response commitment, with a bounded attempt
    budget. There are no retries or synthesized SSE messages after commitment.
 
-Pre-commit does not imply that the engine accepted no work: a retry can duplicate computation.
-The final attempt forwards a retryable HTTP response if no further attempt is available. A stream
-body drop releases router ownership and abandons the upstream body; this alone does not establish
-that the engine promptly aborted generation. Deadlines in the body adapter advance when polled;
-transport backpressure can delay polling. Bounded admission and shutdown remain essential.
+### When an attempt can be retried
+
+Consider an upload routed to worker A with a two-attempt budget. If A returns a configured
+retryable status and the healthy snapshot contains another untried worker, the proxy abandons
+A's response before reading its body. It releases A's reservation, keeps the admission permit,
+and selects again using the latest snapshot. Both attempts consume the same request deadline.
+A may already have performed work by the time its response reaches the gateway.
+
+For a response the proxy will forward, it waits for the first nonempty data frame, trailers, or
+end of body. An upstream read error during that wait can still trigger a retry. Once the proxy
+returns the response, subsequent errors surface on that stream. The body adapter checks its idle
+and total deadlines when polled. Downstream backpressure can delay the next check. Dropping the
+body releases the local reservation. Engine-side cancellation is observable separately on vLLM.
 
 ## Cache state and consistency
 
@@ -136,7 +154,8 @@ For the load guard, use the larger of local outstanding attempts and fresh engin
 waiting requests per worker. Summing would double-count requests already visible to both. This is
 an aggregate approximation: stale engine activity can temporarily inflate pressure, and independent
 traffic plus recently dispatched local work can be undercounted. The local count updates immediately
-under the scheduling lock. Each retry reads new telemetry. KV usage and preemptions remain diagnostic.
+under the scheduling lock. Each retry reads the latest available sample. KV usage and preemptions
+remain diagnostic.
 
 Reserve prompt length minus the chosen worker's confirmed matched tokens, plus a separate explicit
 output budget. Charge the full prompt in load-only mode. Track unknown dimensions independently.

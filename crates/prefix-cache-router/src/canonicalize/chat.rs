@@ -9,7 +9,8 @@ use tokenizers::Tokenizer;
 const TEMPLATE_SHA256: &str = "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f";
 const SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
 
-/// Whether the tokenizer's adjacent chat template matches the implemented text renderer.
+/// Checks the exact bytes of the template next to the tokenizer against the supported digest.
+/// If the Jinja file is absent, reads the embedded template string from `tokenizer_config.json`.
 #[must_use]
 pub fn supports_qwen_chat(tokenizer_path: &Path) -> bool {
     let Some(dir) = tokenizer_path.parent() else {
@@ -41,6 +42,8 @@ struct Message {
     content: String,
 }
 
+/// Returns the rendered prompt and the tokenization flag. Closed turns include their end marker.
+/// The optional generation prompt leaves a new assistant turn open for the model to complete.
 fn render(body: &[u8]) -> Option<(String, bool)> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let object = json.as_object()?;
@@ -97,7 +100,8 @@ fn append_turn(prompt: &mut String, role: &str, text: &str) {
     prompt.push_str("<|im_end|>\n");
 }
 
-/// Tokenize plain-text chat using the pinned Qwen template after checking artifact compatibility.
+/// Encodes the supported text-only chat shape, returning `Ok(None)` for other request shapes.
+/// Callers check [`supports_qwen_chat`] for the tokenizer artifact before using this renderer.
 ///
 /// # Errors
 /// Returns the tokenizer error if encoding the rendered chat fails.
