@@ -16,7 +16,8 @@ and `pcr-kv-events`.
 - Confirmed prefix residency derived from real KV events, with removals, epochs, sequence tracking,
   bounded replay, and invalidation after detected failures.
 - Cache-aware placement reconciles engine queue and running counts with local outstanding requests.
-  It atomically reserves estimated prefill and output budgets through completion or drop.
+  It reserves estimated prefill at dispatch and releases it on observed generation when available.
+  Output budgets stay reserved until the attempt ends.
 - Request-count admission limits, bounded bodies, connect/upload/first-response/stream/total
   deadlines, pre-commit retries, and bounded gateway shutdown.
 - Independent bounded worker telemetry collection: running/waiting requests, KV utilization,

@@ -41,7 +41,7 @@ pub(crate) fn output_budget(body: &Value, chat: bool) -> Option<u32> {
     cap.checked_mul(choices).filter(|n| *n > 0)
 }
 
-/// Token amounts charged at selection and released together when this upstream attempt ends.
+/// Dispatch estimates retained for route diagnostics after prefill completes.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AttemptWork {
     pub(crate) prefill: Option<usize>,

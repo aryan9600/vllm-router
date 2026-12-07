@@ -54,6 +54,7 @@ impl Drop for RequestGuard {
 /// Dropping the body also drops the upstream stream, its worker reservation, and the request guard.
 pub(crate) struct CommittedBody<B> {
     first: Option<Frame<Bytes>>,
+    observer: Option<super::generation::Observer>,
     remaining: B,
     reservation: Option<Reservation>,
     request: Option<RequestGuard>,
@@ -74,10 +75,12 @@ impl<B> CommittedBody<B> {
         idle: Duration,
         deadline: Instant,
         failed_status: bool,
+        observe_generation: bool,
         metrics: Arc<RouterMetrics>,
     ) -> Self {
-        Self {
-            first: Some(first),
+        let mut body = Self {
+            first: None,
+            observer: observe_generation.then(super::generation::Observer::default),
             remaining,
             reservation: Some(reservation),
             request: Some(request),
@@ -87,6 +90,20 @@ impl<B> CommittedBody<B> {
             failed_status,
             done: false,
             metrics,
+        };
+        body.observe(&first);
+        body.first = Some(first);
+        body
+    }
+
+    fn observe(&mut self, frame: &Frame<Bytes>) {
+        if let (Some(observer), Some(bytes)) = (&mut self.observer, frame.data_ref())
+            && let Some(generated) = observer.feed(bytes)
+        {
+            self.observer = None;
+            if generated && let Some(reservation) = &mut self.reservation {
+                reservation.mark_decode_started();
+            }
         }
     }
     // Release the worker charge and the request guard as soon as the terminal outcome is known.
@@ -126,7 +143,11 @@ where
         let result = if let Some(first) = this.first.take() {
             Poll::Ready(Some(Ok(first)))
         } else {
-            Pin::new(&mut this.remaining).poll_frame(cx)
+            let polled = Pin::new(&mut this.remaining).poll_frame(cx);
+            if let Poll::Ready(Some(Ok(frame))) = &polled {
+                this.observe(frame);
+            }
+            polled
         };
         match result {
             Poll::Ready(None) => {
@@ -250,6 +271,7 @@ mod tests {
             Duration::from_secs(1),
             Instant::now() + Duration::from_secs(10),
             false,
+            false,
             Arc::clone(&metrics),
         );
         assert_eq!(body.size_hint().exact(), Some(8));
@@ -262,6 +284,45 @@ mod tests {
         assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 0);
     }
     #[tokio::test]
+    async fn generated_output_releases_only_prefill_before_drop() {
+        let metrics = Arc::new(RouterMetrics::default());
+        let (reservation, request, scheduler, admission, id) = ownership(&metrics);
+        let prefix = Bytes::from_static(b"data: {\"choices\":[{\"text\":");
+        let suffix = Bytes::from_static(b"\"hello\"}]}\n\n");
+        let stream =
+            futures_util::stream::iter([Ok::<_, std::io::Error>(Frame::data(suffix.clone()))]);
+        let mut body = CommittedBody::new(
+            Frame::data(prefix.clone()),
+            StreamBody::new(stream),
+            reservation,
+            request,
+            Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(20),
+            false,
+            true,
+            metrics,
+        );
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            prefix
+        );
+        assert_eq!(scheduler.status(&id)["reserved_prefill_tokens"], 9);
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            suffix
+        );
+        let load = scheduler.status(&id);
+        assert_eq!(load["reserved_prefill_tokens"], 0);
+        assert_eq!(load["reserved_output_tokens"], 12);
+        assert_eq!(load["decoding_requests"], 1);
+        assert_eq!(load["outstanding"], 1);
+        assert_eq!(admission.available_permits(), 0);
+        drop(body);
+        assert_eq!(scheduler.status(&id)["decoding_requests"], 0);
+        assert_eq!(scheduler.status(&id)["reserved_output_tokens"], 0);
+    }
+
+    #[tokio::test]
     async fn dropping_a_stream_releases_load_and_admission() {
         let metrics = Arc::new(RouterMetrics::default());
         let (reservation, request, scheduler, admission, id) = ownership(&metrics);
@@ -272,6 +333,7 @@ mod tests {
             request,
             Duration::from_secs(1),
             Instant::now() + Duration::from_secs(10),
+            false,
             false,
             Arc::clone(&metrics),
         );
@@ -295,6 +357,7 @@ mod tests {
                 request,
                 Duration::from_secs(idle),
                 Instant::now() + Duration::from_secs(total),
+                false,
                 false,
                 Arc::clone(&metrics),
             );
@@ -326,6 +389,7 @@ mod tests {
             request,
             Duration::from_secs(1),
             Instant::now() + Duration::from_secs(10),
+            false,
             false,
             Arc::clone(&metrics),
         );

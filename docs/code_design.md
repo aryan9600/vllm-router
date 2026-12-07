@@ -164,8 +164,9 @@ Reserve prompt length minus the chosen worker's confirmed matched tokens, plus a
 output budget. Charge the full prompt in load-only mode. Track unknown dimensions independently.
 Prefill breaks ties when all tied workers have known local prefill and no excess engine count.
 Output caps stay separate because a requested maximum may be much larger than actual generation.
-A reservation is fixed at dispatch and released with the attempt. It measures neither remaining
-decode tokens nor elapsed GPU time. See the [worked example](vllm-integration.md).
+A single-choice SSE stream releases its prefill charge on the first observed generated text or
+token ID. The outstanding request and output budget remain charged until completion or drop.
+Other response shapes retain the prefill estimate until the attempt ends. See the [worked example](vllm-integration.md).
 
 ## Next scheduler design
 

@@ -20,6 +20,7 @@ use crate::state::ConfirmedResidencyIndex;
 #[derive(Default)]
 struct Load {
     outstanding: usize,
+    decoding: usize,
     selected: u64,
     reserved_prefill: usize,
     reserved_output: u64,
@@ -38,6 +39,33 @@ pub(crate) struct Reservation {
     state: Arc<Mutex<SchedulingState>>,
     endpoint: EndpointId,
     pub(crate) work: AttemptWork,
+    decode_started: bool,
+}
+
+impl Load {
+    fn release_prefill(&mut self, work: AttemptWork) {
+        self.reserved_prefill -= work.prefill.unwrap_or(0);
+        self.unknown_prefill -= usize::from(work.prefill.is_none());
+    }
+}
+
+impl Reservation {
+    /// Keep the outstanding request and its output budget charged throughout decode.
+    pub(crate) fn mark_decode_started(&mut self) {
+        if !self.decode_started {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let load = state
+                .loads
+                .get_mut(&self.endpoint)
+                .expect("reserved endpoint");
+            load.release_prefill(self.work);
+            load.decoding += 1;
+            self.decode_started = true;
+        }
+    }
 }
 
 impl Drop for Reservation {
@@ -51,9 +79,12 @@ impl Drop for Reservation {
             .get_mut(&self.endpoint)
             .expect("reserved endpoint");
         load.outstanding -= 1;
-        load.reserved_prefill -= self.work.prefill.unwrap_or(0);
+        if self.decode_started {
+            load.decoding -= 1;
+        } else {
+            load.release_prefill(self.work);
+        }
         load.reserved_output -= u64::from(self.work.output.unwrap_or(0));
-        load.unknown_prefill -= usize::from(self.work.prefill.is_none());
         load.unknown_output -= usize::from(self.work.output.is_none());
     }
 }
@@ -170,17 +201,14 @@ impl Scheduler {
             });
         }
         let reason = if matched_blocks > 0 {
-            "cache_affinity"
-        } else {
-            "least_outstanding"
-        };
-        if matched_blocks > 0 {
             self.metrics
                 .cache_affinity_routes
                 .fetch_add(1, Ordering::Relaxed);
+            "cache_affinity"
         } else {
             self.metrics.fallback_routes.fetch_add(1, Ordering::Relaxed);
-        }
+            "least_outstanding"
+        };
         let endpoint = candidates.remove(0);
         let id = endpoint.endpoint().id().clone();
         let load = state.loads.entry(id.clone()).or_default();
@@ -197,6 +225,7 @@ impl Scheduler {
             reservation: Reservation {
                 state: Arc::clone(&self.state),
                 endpoint: id,
+                decode_started: false,
                 work,
             },
             matched_tokens,
@@ -211,7 +240,7 @@ impl Scheduler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let empty = Load::default();
         let load = state.loads.get(id).unwrap_or(&empty);
-        json!({"outstanding":load.outstanding,"selected":load.selected,
+        json!({"outstanding":load.outstanding,"decoding_requests":load.decoding,"selected":load.selected,
             "reserved_prefill_tokens":load.reserved_prefill,"reserved_output_tokens":load.reserved_output,
             "unknown_prefill_requests":load.unknown_prefill,"unknown_output_requests":load.unknown_output})
     }

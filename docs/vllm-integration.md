@@ -401,8 +401,11 @@ final block. A retry releases the old reservation and computes a new estimate fo
 The confirmed match is an estimate of reuse. A block-aligned prompt can still require the final
 block to be recomputed for logits.
 
-The totals describe active attempts at dispatch. They stay charged through the stream, even after
-prefill has finished. Each attempt releases its charge on completion, failure or cancellation.
+For a successful single-choice SSE stream the first generated text or token ID releases the
+prefill charge. Role announcements, usage and prompt-token IDs leave it in place. Echoed,
+batched, non-streaming and multi-choice responses hold the charge until the attempt ends.
+A malformed or oversized event (64 KiB limit) stops observation. Forwarding continues unchanged.
+The outstanding request and output budget stay charged through completion, failure or cancellation.
 For plain text completions and supported chats, the proxy returns `x-pcr-prompt-tokens` and
 `x-pcr-estimated-prefill-tokens`. An explicit output cap produces `x-pcr-output-budget-tokens`.
 For multiple choices the budget is the per-choice cap times `n`. Chat uses

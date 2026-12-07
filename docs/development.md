@@ -149,8 +149,9 @@ These signals are not yet used for latency prediction or admission.
 
 During an open stream, inspect each endpoint's `load` in `/status`. `reconciled_requests` is
 the larger of local outstanding attempts and usable engine running plus waiting counts.
-`reserved_prefill_tokens` and `reserved_output_tokens` sum known dispatch estimates for active
-local attempts. Read `unknown_prefill_requests` and `unknown_output_requests` alongside them.
+`reserved_prefill_tokens` sums estimates still charged for prefill. Once generated output is
+observed, `decoding_requests` increases and the prefill charge drops. The output budget remains
+in `reserved_output_tokens` until that attempt ends. Read `unknown_prefill_requests` and `unknown_output_requests` alongside them.
 All four token-accounting gauges are also available in Prometheus with a `pcr_` prefix.
 The stream demo prints per-request estimates when the gateway supplies the corresponding headers.
 

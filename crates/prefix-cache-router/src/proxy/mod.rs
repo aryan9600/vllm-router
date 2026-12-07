@@ -1,6 +1,7 @@
 //! Bounded transparent forwarding with scheduling, commitment-aware retry, and streaming ownership.
 
 mod body;
+mod generation;
 mod headers;
 
 use std::collections::HashMap;
@@ -26,8 +27,8 @@ use crate::canonicalize::CompletionCanonicalizer;
 use crate::config::{LimitsConfig, RetryConfig, RoutingConfig, RoutingPolicy};
 use crate::endpoint::{Endpoint, EndpointRegistry, EventState};
 use crate::metrics::RouterMetrics;
-use crate::routing::Scheduler;
-use crate::routing::work::{AttemptWork, RequestWork, output_budget};
+use crate::routing::work::{RequestWork, output_budget};
+use crate::routing::{Scheduler, Selection};
 use crate::state::ConfirmedResidencyIndex;
 use crate::telemetry::TelemetryStore;
 
@@ -184,6 +185,7 @@ impl ProxyState {
                 .iter()
                 .find(|e| e.endpoint().id() == endpoint.id());
             for name in [
+                "decoding_requests",
                 "reserved_prefill_tokens",
                 "reserved_output_tokens",
                 "unknown_prefill_requests",
@@ -233,13 +235,14 @@ pub(crate) async fn forward(
     };
     let permit = Arc::new(permit);
     let mut guard = RequestGuard::new(Arc::clone(&permit), Arc::clone(&state.metrics));
-    let (parts, body, work) = match prepare(&state, request, deadline, &permit).await {
-        Ok(prepared) => prepared,
-        Err(status) => {
-            guard.finish(false);
-            return status_response(status);
-        }
-    };
+    let (parts, body, work, observe_generation) =
+        match prepare(&state, request, deadline, &permit).await {
+            Ok(prepared) => prepared,
+            Err(status) => {
+                guard.finish(false);
+                return status_response(status);
+            }
+        };
     let path = parts
         .uri
         .path_and_query()
@@ -281,14 +284,7 @@ pub(crate) async fn forward(
             Ok(Ok((mut response_parts, incoming, first))) => {
                 state.metrics.first_byte.observe(started.elapsed());
                 let failed_status = !response_parts.status.is_success();
-                route_headers(
-                    &mut response_parts.headers,
-                    endpoint,
-                    matched_tokens,
-                    selection.reason,
-                    selection.reservation.work,
-                    attempt + 1,
-                );
+                route_headers(&mut response_parts.headers, &selection, attempt + 1);
                 let response_body = if let Some(first) = first {
                     Body::new(CommittedBody::new(
                         first,
@@ -298,6 +294,7 @@ pub(crate) async fn forward(
                         state.limits.stream_idle_timeout,
                         deadline,
                         failed_status,
+                        observe_generation && generation::is_event_stream(&response_parts),
                         Arc::clone(&state.metrics),
                     ))
                 } else {
@@ -385,7 +382,7 @@ async fn prepare(
     request: Request,
     deadline: Instant,
     permit: &Arc<tokio::sync::OwnedSemaphorePermit>,
-) -> Result<(http::request::Parts, Bytes, RequestWork), StatusCode> {
+) -> Result<(http::request::Parts, Bytes, RequestWork, bool), StatusCode> {
     let (parts, body) = request.into_parts();
     let body_deadline = deadline.min(Instant::now() + state.limits.request_body_timeout);
     let body = match timeout_at(body_deadline, to_bytes(body, state.limits.max_body_bytes)).await {
@@ -455,19 +452,17 @@ async fn prepare(
             prompt,
             output_budget,
         },
+        generation::observable(&json, chat),
     ))
 }
 
 /// Reports estimates for the attempt that supplied the response. Remove optional upstream values
 /// first so an unknown estimate is represented by an absent header.
-fn route_headers(
-    headers: &mut http::HeaderMap,
-    endpoint: &Endpoint,
-    matched_tokens: usize,
-    reason: &str,
-    work: AttemptWork,
-    attempts: usize,
-) {
+fn route_headers(headers: &mut http::HeaderMap, selection: &Selection, attempts: usize) {
+    let endpoint = selection.endpoint.endpoint();
+    let work = selection.reservation.work;
+    let matched_tokens = selection.matched_tokens;
+    let reason = selection.reason;
     for (name, value) in [
         ("x-pcr-endpoint", endpoint.id().as_str().to_owned()),
         ("x-pcr-matched-tokens", matched_tokens.to_string()),
