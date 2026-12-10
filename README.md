@@ -1,9 +1,29 @@
 # AtlasKV
 
 AtlasKV is a Rust inference gateway that routes requests across vLLM replicas serving the same
-model. When a client the same tokens on its next turn, one replica may already
+model. When a client sends the same tokens on its next turn, one replica may already
 have most of the prompt in its KV cache. AtlasKV tracks which replica holds that prefix and
 whether it has room to process the rest.
+
+## Architecture
+
+One gateway serves both replicas. Solid arrows show the request and response path. Dotted arrows
+show how background tasks keep the scheduler's view of each worker up to date.
+
+```mermaid
+flowchart TD
+    accTitle: AtlasKV gateway and vLLM replicas
+    Client["Inference client"] <-->|HTTP, including SSE| Proxy
+    subgraph Gateway["AtlasKV · one Rust process"]
+        Proxy["HTTP proxy and tokenizer"] -->|Prompt length and prefix keys| Pick
+        Pick["Scheduler and local reservations"] -->|Worker choice| Proxy
+        Cache["Prefix residency index"] -.-> Pick
+        Load["Worker health and engine load"] -.-> Pick
+    end
+    Proxy <-->|Selected replica| Fleet["vLLM replicas A and B · each owns its KV cache"]
+    Fleet -.->|ZeroMQ block events| Cache
+    Fleet -.->|HTTP health and metrics| Load
+```
 
 ## When does a warm cache win?
 
@@ -21,21 +41,35 @@ A moment later, another stream on B produces its first token and releases a 2,04
 reservation. B now has room for the same prompt and can win on cache affinity while that earlier
 stream is still generating.
 
-## How AtlasKV makes that call
+## How the scheduler chooses a worker
 
-- **Track the cache.** Each worker publishes KV block stores and removals over ZeroMQ. AtlasKV
-  derives prefix keys from those events and from incoming prompts. A match counts only for
-  consecutive blocks from the start of the prompt. A gap in the event stream triggers bounded
-  replay. Cache affinity resumes once the worker's event stream is synchronized.
-- **Choose a worker.** The default `load_aware` policy compares the gateway's outstanding attempts
-  with vLLM's fresh running-plus-waiting count and uses the larger value. Among workers
-  that fit the optional prefill budget and fall within the configured load slack, it prefers the
-  longest confirmed prefix. Selection and reservation share a lock so two simultaneous requests
-  cannot spend the same capacity.
-- **Follow the stream.** vLLM owns GPU execution, continuous batching and KV allocation. AtlasKV
-  forwards the original SSE bytes. On supported single-choice streams, the first generated text
-  or token ID releases prefill. The request slot and output reservation stay held until the
-  attempt ends. A client disconnect drops the upstream body. Retries end at response commitment.
+For each attempt, the default `load_aware` policy considers healthy, compatible workers the
+request has yet to try. It counts only consecutive cached blocks from the start of the prompt.
+A worker gets zero cache credit while it recovers from a gap in its event stream.
+
+```mermaid
+flowchart TD
+    accTitle: Worker selection under the load-aware policy
+    Match["Find each worker's longest confirmed prefix"] --> Budget{"Prefill budget enabled?"}
+    Budget -->|Yes| Fit["Keep workers with room for prompt tokens minus matched tokens"]
+    Fit -->|Unknown prompt length| Unknown["422 · unknown prefill"]
+    Fit -->|None fit| Full["503 · prefill budget exhausted"]
+    Fit -->|At least one fits| Guard
+    Budget -->|No| Guard["Keep workers within load slack of the least busy candidate"]
+    Guard --> Rank["Prefer longest prefix, then lowest load"]
+    Rank --> Reserve["Break ties and reserve the chosen worker under the same lock"]
+    Reserve --> Send["Forward the original request"]
+```
+
+Load is the larger of the gateway's outstanding count and the worker's fresh running-plus-waiting
+count. Without a usable scrape, the gateway uses its own count. If prefix length and load tie,
+it prefers less reserved prefill when it can account for all tied workers' load. Remaining ties
+rotate. The budget check and reservation share a lock so concurrent attempts cannot spend the
+same capacity.
+
+On supported single-choice streams, the first generated text or token ID releases prefill. The
+request slot and output reservation stay held until the attempt ends. A client disconnect drops
+the upstream body. Retries end at response commitment.
 
 Both `/v1/completions` and `/v1/chat/completions` support streaming and non-streaming requests.
 Cache affinity covers string prompts and plain-text chat with the pinned Qwen template.
